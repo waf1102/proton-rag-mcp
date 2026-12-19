@@ -184,7 +184,8 @@ def add_unrelated_mail(catalog, count):
             ),
         )
         db.execute(
-            "INSERT INTO documents SELECT key,'Archive','1',key,digest,key,1,1 "
+            "INSERT INTO documents (key,folder,validity,uid,digest,message_key,active,synthetic) "
+            "SELECT key,'Archive','1',key,digest,key,1,1 "
             "FROM messages WHERE key LIKE 'noise-%'"
         )
         db.execute(
