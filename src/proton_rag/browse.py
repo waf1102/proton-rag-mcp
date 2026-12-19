@@ -96,18 +96,38 @@ class Browser:
             [needle],
         )
 
-    def list(self, *, cursor=None, limit=None, order=None, preview=None, max_bytes=None,
-             thread_of=None, **options):
+    def list(
+        self,
+        *,
+        cursor=None,
+        limit=None,
+        order=None,
+        preview=None,
+        max_bytes=None,
+        thread_of=None,
+        **options,
+    ):
         if cursor:
-            if limit is not None or order is not None or preview is not None or (
-                max_bytes is not None or thread_of is not None
-                or any(v is not None for v in options.values())
+            if (
+                limit is not None
+                or order is not None
+                or preview is not None
+                or (
+                    max_bytes is not None
+                    or thread_of is not None
+                    or any(v is not None for v in options.values())
+                )
             ):
                 raise ValueError("Continue with cursor alone")
             try:
                 saved = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
                 selected, limit, order, preview, max_bytes, thread_of, after = (
-                    saved["f"], saved["l"], saved["o"], saved["p"], saved["b"], saved["t"],
+                    saved["f"],
+                    saved["l"],
+                    saved["o"],
+                    saved["p"],
+                    saved["b"],
+                    saved["t"],
                     saved["a"],
                 )
             except (ValueError, KeyError, TypeError, binascii.Error):
@@ -173,8 +193,13 @@ class Browser:
         def token(row):
             raw = json.dumps(
                 {
-                    "f": selected, "l": limit, "o": order, "p": preview, "b": max_bytes,
-                    "t": thread_of, "a": [row["sent_at"], row["key"]],
+                    "f": selected,
+                    "l": limit,
+                    "o": order,
+                    "p": preview,
+                    "b": max_bytes,
+                    "t": thread_of,
+                    "a": [row["sent_at"], row["key"]],
                 },
                 separators=(",", ":"),
             )
@@ -270,9 +295,7 @@ class Browser:
         where, args = predicate(self.catalog, selected)
         counts, labels, latest_by = Counter(), {}, {}
         with closing(self.catalog.connect()) as db:
-            base = (
-                "FROM messages m LEFT JOIN message_dates md ON md.key=m.key WHERE " + where
-            )
+            base = "FROM messages m LEFT JOIN message_dates md ON md.key=m.key WHERE " + where
             total = db.execute("SELECT COUNT(*) " + base, args).fetchone()[0]
             if group_by == "folder":
                 rows = db.execute(
@@ -338,7 +361,5 @@ class Browser:
         result = {}
         for name, address in getaddresses([str(meta.get(f, "") or "") for f in fields]):
             if address:
-                result.setdefault(
-                    address.casefold(), f"{name} <{address}>" if name else address
-                )
+                result.setdefault(address.casefold(), f"{name} <{address}>" if name else address)
         return list(result.items()) or [("(none)", "(none)")]

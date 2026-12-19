@@ -8,8 +8,17 @@ from proton_rag.mcp_server import build
 from test_mail_reading import call
 
 
-def message(catalog, i, subject, *, sender="peer@example.test", recipient="me@example.test",
-            folder="INBOX", attachments=(), cc=""):
+def message(
+    catalog,
+    i,
+    subject,
+    *,
+    sender="peer@example.test",
+    recipient="me@example.test",
+    folder="INBOX",
+    attachments=(),
+    cc="",
+):
     key = "proton-mail-" + format(i, "064x")
     metadata = {
         "subject": subject,
@@ -30,8 +39,14 @@ def mailbox(tmp_path):
     keys = [
         message(catalog, 3, "Plans", sender="Alice <alice@example.test>"),
         message(catalog, 1, "Invoice", sender="shop@example.test", attachments=["inv.pdf"]),
-        message(catalog, 5, "Re: Plans", sender="me@example.test",
-                recipient="alice@example.test", folder="Sent"),
+        message(
+            catalog,
+            5,
+            "Re: Plans",
+            sender="me@example.test",
+            recipient="alice@example.test",
+            folder="Sent",
+        ),
         message(catalog, 2, "News", sender="news@example.test", cc="bob@example.test"),
         message(catalog, 4, "Plans", sender="alice@example.test", recipient="me@example.test"),
     ]
@@ -109,7 +124,9 @@ async def test_unread_filter_uses_synced_flags_and_leaves_unknown_out(tmp_path):
     assert await subjects(unread=False) == ["Plans", "Invoice"]
     counted = await call(server, "mail_stats", {"group_by": "folder", "unread": True})
     assert [(g["group"], g["count"]) for g in counted["groups"]] == [("INBOX", 2)]
-    folders = {f["folder"]: f["unread"] for f in (await call(server, "list_folders", {}))["folders"]}
+    folders = {
+        f["folder"]: f["unread"] for f in (await call(server, "list_folders", {}))["folders"]
+    }
     assert folders == {"INBOX": 2, "Sent": None}
 
 
