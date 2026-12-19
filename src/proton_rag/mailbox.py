@@ -61,6 +61,7 @@ class Inventory:
     folder: str
     validity: str
     uids: tuple[str, ...]
+    unseen: frozenset[str] | None = None
 
 
 class Mailbox:
@@ -144,7 +145,25 @@ class Mailbox:
         uids = self._uids()
         if len(uids) != int(counts[0]):
             raise SnapshotError("Listing count changed")
-        return Inventory(folder, validity[0].decode(), uids)
+        return Inventory(folder, validity[0].decode(), uids, self._unseen(uids))
+
+    def _unseen(self, uids):
+        if not uids:
+            return frozenset()
+        status, rows = self.wire.uid("FETCH", "1:*", "(UID FLAGS)")
+        if status != "OK":
+            raise SnapshotError("Flags unavailable")
+        unseen = set()
+        for row in rows:
+            if isinstance(row, tuple):
+                row = row[0]
+            if not isinstance(row, bytes):
+                continue
+            uid = re.search(rb"\bUID (\d+)\b", row)
+            flags = re.search(rb"\bFLAGS \(([^)]*)\)", row)
+            if uid and flags and b"\\seen" not in flags[1].lower().split():
+                unseen.add(uid[1].decode())
+        return frozenset(unseen)
 
     def verify(self, inventory):
         if set(self._uids()) != set(inventory.uids):

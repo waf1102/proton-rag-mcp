@@ -26,6 +26,7 @@ def test_inventory_exceeds_old_limit_and_fetch_uses_peek():
     wire.response.return_value = ("UIDVALIDITY", [b"123"])
     wire.uid.side_effect = [
         ("OK", [uids]),
+        ("OK", [b"1 (UID 1 FLAGS (\\Seen))", b"2 (FLAGS (\\Flagged) UID 2)"]),
         ("OK", [b"1 (UID 7 RFC822.SIZE 4)"]),
         ("OK", [(b"1 (UID 7 BODY[] {4}", b"mail"), b")"]),
         ("OK", [uids]),
@@ -33,10 +34,12 @@ def test_inventory_exceeds_old_limit_and_fetch_uses_peek():
     box = Mailbox(wire)
     inv = box.inventory("INBOX")
     assert len(inv.uids) == 3001
+    assert inv.unseen == {"2"}
+    assert wire.uid.call_args_list[1].args == ("FETCH", "1:*", "(UID FLAGS)")
     assert box.fetch("7") == b"mail"
     box.verify(inv)
     wire.select.assert_called_once_with(b'"INBOX"', readonly=True)
-    assert wire.uid.call_args_list[2].args == ("FETCH", "7", "(UID BODY.PEEK[])")
+    assert wire.uid.call_args_list[3].args == ("FETCH", "7", "(UID BODY.PEEK[])")
     box.close()
     wire.logout.assert_called_once()
     wire.close.assert_not_called()
@@ -54,7 +57,7 @@ def test_changed_inventory_refuses_reconciliation():
     wire = Mock()
     wire.select.return_value = ("OK", [b"1"])
     wire.response.return_value = ("UIDVALIDITY", [b"1"])
-    wire.uid.side_effect = [("OK", [b"7"]), ("OK", [b"7 8"])]
+    wire.uid.side_effect = [("OK", [b"7"]), ("OK", [b"1 (UID 7 FLAGS ())"]), ("OK", [b"7 8"])]
     box = Mailbox(wire)
     inv = box.inventory("INBOX")
     with pytest.raises(SnapshotError):

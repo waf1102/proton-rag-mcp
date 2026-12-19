@@ -128,3 +128,20 @@ def test_coverage_excludes_retained_folders_and_old_uidvalidity(tmp_path):
     catalog.observe(Inventory("INBOX", "3", ("7",)))
     assert catalog.coverage()["coverage_complete"] is False
     assert catalog.coverage()["folder_entries_indexed"] == 0
+
+
+def test_read_status_recorded_per_location_and_viewed_per_message(tmp_path):
+    catalog = Catalog(tmp_path / "catalog.db")
+    seed(catalog)
+    catalog.intent("copy", "Archive", "2", "4", "abc", False, {})
+    catalog.activate("copy", [])
+    status = "SELECT seen FROM message_read_status WHERE message_key=?"
+    with catalog.connect() as db:
+        assert db.execute(status, (KEY,)).fetchone()[0] is None
+    catalog.record_seen(Inventory("INBOX", "1", ("7",), frozenset()))
+    catalog.record_seen(Inventory("Archive", "2", ("4",), frozenset({"4"})))
+    with catalog.connect() as db:
+        assert db.execute(status, (KEY,)).fetchone()[0] == 0
+    catalog.record_seen(Inventory("Archive", "2", ("4",), frozenset()))
+    with catalog.connect() as db:
+        assert db.execute(status, (KEY,)).fetchone()[0] == 1
