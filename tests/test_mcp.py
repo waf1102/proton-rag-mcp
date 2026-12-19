@@ -89,15 +89,18 @@ async def test_python_sdk_client():
             init = await client.initialize()
             assert init.protocolVersion
             tools = (await client.list_tools()).tools
-            assert [t.name for t in tools] == [
-                "search_mail",
-                "index_status",
-                "read_mail",
-                "read_mail_batch",
-                "related_mail",
-                "grep_mail",
-            ]
-            assert tools[0].annotations.readOnlyHint
+            named = {tool.name: tool for tool in tools}
+            assert named["search_mail"].annotations.readOnlyHint
+            assert named["read_attachment_text"].annotations.readOnlyHint
+            found = await client.call_tool("search_mail", {"query": "SDKSCAN739", "mode": "exact"})
+            assert not found.isError
+            ocr_source = json.loads(found.content[0].text)["sources"][0]
+            attachment = await client.call_tool(
+                "read_attachment_text", {"source_id": ocr_source["citation"]}
+            )
+            assert not attachment.isError
+            assert attachment.structuredContent == json.loads(attachment.content[0].text)
+            assert "SDKSCAN739 confirmed" in attachment.content[0].text
             result = await client.call_tool("search_mail", {"query": "When does cobalt arrive?"})
             assert not result.isError
             assert (
@@ -231,13 +234,5 @@ async def test_answer_tool_available_with_key_without_ledger():
 
     server = build(Mock(), Mock(), api_key="fixture")
     tools = await server.list_tools()
-    assert {t.name for t in tools} == {
-        "search_mail",
-        "index_status",
-        "read_mail",
-        "read_mail_batch",
-        "related_mail",
-        "grep_mail",
-        "answer_mail",
-    }
+    assert next(tool for tool in tools if tool.name == "answer_mail").annotations.openWorldHint
     assert "private email" in next(t.description for t in tools if t.name == "answer_mail")

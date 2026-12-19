@@ -30,14 +30,51 @@ async def run():
         async with ClientSession(r, w) as client:
             init = await client.initialize()
             tools = await client.list_tools()
-            assert [t.name for t in tools.tools] == [
-                "search_mail",
-                "index_status",
-                "read_mail",
-                "read_mail_batch",
-                "related_mail",
-                "grep_mail",
-            ]
+            named_tools = {tool.name: tool for tool in tools.tools}
+            assert named_tools["read_attachment_text"].annotations.readOnlyHint
+            assert named_tools["search_mail"].annotations.readOnlyHint
+            if os.environ.get("RAG_INTEROP_OCR_QUERY"):
+                found = await client.call_tool(
+                    "search_mail",
+                    {
+                        "query": os.environ["RAG_INTEROP_OCR_QUERY"],
+                        "mode": "exact",
+                    },
+                )
+                assert not found.isError
+                source = json.loads(found.content[0].text)["sources"][0]
+                assert source["citation"].startswith("attachment:///")
+                page = await client.call_tool(
+                    "read_attachment_text", {"source_id": source["citation"]}
+                )
+                assert not page.isError
+                assert json.loads(page.content[0].text)["method"] in ("ocr", "native")
+            if os.environ.get("RAG_INTEROP_OCR_SEMANTIC_QUERY"):
+                found = await client.call_tool(
+                    "search_mail",
+                    {
+                        "query": os.environ["RAG_INTEROP_OCR_SEMANTIC_QUERY"],
+                        "max_bytes": 16000,
+                    },
+                )
+                assert not found.isError
+                sources = json.loads(found.content[0].text)["sources"]
+                source = next(s for s in sources if s.get("provenance", {}).get("method") == "ocr")
+                assert source["citation"].startswith("attachment:///")
+                for span in source["source_spans"]:
+                    page = await client.call_tool(
+                        "read_attachment_text",
+                        {
+                            "source_id": source["citation"],
+                            "offset": span["start"],
+                            "length": span["end"] - span["start"],
+                        },
+                    )
+                    assert not page.isError
+                    assert (
+                        json.loads(page.content[0].text)["text"]
+                        == source["text"][span["document_start"] : span["document_end"]]
+                    )
             result = await client.call_tool(
                 "search_mail",
                 {"query": os.environ.get("RAG_INTEROP_QUERY", "When does cobalt arrive?")},

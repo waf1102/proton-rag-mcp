@@ -1,4 +1,4 @@
-# AnythingLLM to Qdrant migration
+# Verified index migrations
 
 The compatibility exporter runs only in the old pinned image. The supported runtime uses SQLite, Qdrant and Ollama. Indexing need not be complete before migration: cached message content and folder progress are retained, and unread messages are indexed afterward using read-only IMAP.
 
@@ -69,3 +69,35 @@ Switch the stable app symlink, daemon settings and MCP client settings to the ne
 Stop the new writer. Preserve its current catalog and Qdrant snapshot before changing anything. Restore the complete frozen old catalog/backend pair and old configuration/app target, then restart the old backend and writer. Normal read-only synchronization catches up on mail received after the freeze. First export/preserve newly cached messages that have since disappeared from Bridge, so rollback cannot discard their only remaining cached copy. Never pair the migrated catalog with the old backend, or the old catalog with Qdrant.
 
 No migration step writes to Proton Mail folders, flags or messages.
+
+## Selective text and OCR shadow migration
+
+Use this path for an already published SQLite/Qdrant pair. It keeps the same embedding profile and combines selective body text and current native/OCR pages in one cutover. It does not use a Lance export, refetch mail, change Proton folders, or perform a model-profile migration.
+
+1. Take a paired backup and check headroom for the source, independent target catalog (including retained BLOBs), temporary catch-up snapshot and both collections. Configure/install OCR binaries and language packs explicitly, then complete the desired bounded source/OCR backfill. Missing historical bytes and failed/skipped pages remain coverage limits.
+2. Point `RAG_STATE_DIR` and `QDRANT_COLLECTION` at a **new target pair**, retaining the same Qdrant/Ollama endpoints and model/profile settings. The source path below is the original catalog, not the target. Keep private directories mode 0700. Source indexing may continue during initial shadow work.
+
+```sh
+export RAG_STATE_DIR=/absolute/private/selective-target
+export QDRANT_COLLECTION=proton-mail-selective
+uv run proton-rag-migrate shadow-import \
+  --source-catalog /absolute/private/original/catalog.db --limit 25
+```
+
+Repeat to finish the captured snapshot. A SIGTERM/crash never publishes the staged binding; completed messages are verified and skipped, pending writes replay. Reuse requires a verified source vector with identical profile and literal chunk input. Changed/new body or OCR chunks embed; zero-search-text messages receive ready empty manifests. Every transformed chunk is verified against original-body/page ranges, independent of its original cached-message hash.
+
+3. Stop the original daemon and coordinate any extraction/OCR CLI writers. Final catch-up requires exclusive `maintenance.lock` and `daemon.lock` in both state directories; a busy writer refuses the command rather than racing it.
+
+```sh
+uv run proton-rag-migrate shadow-bind \
+  --source-catalog /absolute/private/original/catalog.db --limit 25
+```
+
+Repeat while `published=false`; each invocation takes a fresh consistent source snapshot, includes late OCR publications/new mail, removes deleted active-source manifests and processes a bounded set of changed messages. Omit `--limit` only for an explicitly unbounded final run. `shadow-bind` checks active membership, source revisions, original/embedding hashes, source maps, vector proofs, exact collection counts and representative vector queries before publishing. Any failure leaves the original binding intact and the target unpublished/resumable. `shadow-verify --source-catalog ...` verifies without publication and rejects changed source state pending catch-up.
+
+4. After `published=true`, switch daemon and MCP client configuration to the target state-directory/collection together, then reconnect clients and restart ingestion. A mismatched pair refuses startup. Exercise scan-only semantic discovery, read its page citation, verify original quoted wording through exact/grep/read and confirm source/folder/date filters. New ingestion uses the same policy; later OCR publication updates affected messages via durable bounded intents, not another whole-mailbox rebuild.
+5. Run paired backup/isolated restore and the frozen quality comparison. Retain the prior verified pair and private configuration until acceptance. Roll back only to that complete pair; preserve new target-only cached evidence before reverting if its Bridge source has disappeared. Do not mix catalogs/collections or delete the prior pair merely because the target started.
+
+Fresh empty indexes use `selective-v1` automatically. Existing legacy bindings continue their original policy until this explicit migration. OCR counts describe additional content coverage, not a ranking-only gain; no speedup is implied.
+
+Shadow files are committed and closed before atomic replacement. Staged target snapshots use a standalone rollback journal so source WAL state cannot leave a new catalog paired with old sidecar data; the original source journal/data remain untouched. A busy staged journal fails closed.

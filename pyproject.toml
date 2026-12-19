@@ -13,6 +13,7 @@ dependencies = [
     "pypdf>=6,<7",
     "python-docx>=1.2,<2",
     "regex>=2024.11.6",
+    "Pillow>=11,<13",
 ]
 
 [project.scripts]
@@ -21,6 +22,8 @@ proton-rag-mcp = "proton_rag.mcp_server:main"
 proton-rag-migrate = "proton_rag.migration:main"
 proton-rag-lexical = "proton_rag.lexical:main"
 proton-rag-backup = "proton_rag.backup:main"
+proton-rag-extract-backfill = "proton_rag.extraction_backfill:main"
+proton-rag-ocr-backfill = "proton_rag.extraction_backfill:ocr_main"
 
 [dependency-groups]
 dev = ["pytest>=8,<10", "pytest-asyncio>=1,<2", "ruff>=0.14,<1"]

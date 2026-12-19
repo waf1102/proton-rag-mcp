@@ -100,6 +100,10 @@ class Catalog:
 
             initialize(db)
 
+            from .extraction_state import initialize as initialize_sources
+
+            initialize_sources(db)
+
     @staticmethod
     def _date(metadata):
         try:
@@ -209,7 +213,8 @@ class Catalog:
                 (json.dumps(runtime),),
             )
 
-    def coverage(self):
+    def coverage(self, *, include_extraction=True):
+        """Mailbox inventory; opt out of expensive extraction diagnostics for retrieval."""
         with self.connect() as db:
             scope = db.execute("SELECT value FROM catalog_settings WHERE name='folders'").fetchone()
             runtime = db.execute(
@@ -293,6 +298,7 @@ class Catalog:
         known = bool(scope) and all(r["expected"] is not None for r in reports)
         return {
             **index_status,
+            **({"extraction": self.extraction_coverage()} if include_extraction else {}),
             "runtime": json.loads(runtime[0]) if runtime else {"state": "unknown"},
             "coverage_complete": known and all(r["complete"] for r in reports),
             "folder_entries_expected": sum(r["expected"] for r in reports) if known else None,
@@ -317,6 +323,11 @@ class Catalog:
             "The unique mailbox total is unknown until content is read. Missing results do not prove that mail does not exist; "
             "older mail may still be unindexed. Use read_mail to open search results.",
         }
+
+    def extraction_coverage(self):
+        from .extraction_state import coverage
+
+        return coverage(self)
 
     def bind_workspace(self, workspace):
         with self.connect() as db:
@@ -482,6 +493,9 @@ class Catalog:
 
     @staticmethod
     def _forget_content(db, key):
+        from .extraction_state import purge
+
+        purge(db, key)
         db.execute("DELETE FROM orphan_marks WHERE key=?", (key,))
         db.execute("DELETE FROM message_text WHERE key=?", (key,))
         db.execute("DELETE FROM message_aliases WHERE message_key=?", (key,))

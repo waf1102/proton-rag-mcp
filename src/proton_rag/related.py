@@ -1,7 +1,6 @@
-"""Bounded related-message discovery; subject/participant matches are not RFC threads."""
+"""Bounded RFC relationships and explicitly heuristic related-message candidates."""
 
 from contextlib import closing
-from email.utils import getaddresses
 import json
 import re
 import sqlite3
@@ -10,6 +9,9 @@ import time
 from .evidence import MAX_MESSAGE_CHARS, citation, resolve
 from .lexical import predicate, register_correspondence, ranked_hits
 from .retrieval import Pages, coverage_summary, serialize, wire_size
+
+from . import threads
+from .index_state import read_phases
 
 
 def normalized_subject(subject):
@@ -48,13 +50,7 @@ def correspondence_keys(
 
 
 def participants(metadata):
-    return {
-        address.casefold()
-        for _, address in getaddresses(
-            [str(metadata.get(k, "")) for k in ["sender", "recipients", "cc"]]
-        )
-        if address
-    }
+    return threads.participants(metadata)
 
 
 def body_excerpt(text):
@@ -86,7 +82,7 @@ class RelatedMail:
             ).fetchone()
             is not None
         )
-        return active and (self.state is None or self.state.phases([key]).get(key) == "ready")
+        return active and (self.state is None or read_phases(self.state, [key]).get(key) == "ready")
 
     def query(
         self, *, message_id=None, subject=None, max_bytes=None, cursor=None, outcome_query=None
@@ -117,11 +113,15 @@ class RelatedMail:
             needle = normalized_subject(
                 subject if subject is not None else metadata.get("subject", "")
             )
-            if len(needle) < 3 or len(needle) > 1000 or len(people) < 2:
-                raise ValueError(
-                    "Related search needs a subject and at least two participant addresses; use search_mail filters instead"
-                )
             deadline = self.clock() + self.scan_seconds
+            linked = threads.members(
+                self.catalog,
+                seed_key,
+                clock=self.clock,
+                scan_seconds=max(0, deadline - self.clock()),
+            )
+            linked_keys = set(linked.message_ids)
+            fallback = 3 <= len(needle) <= 1000 and len(people) >= 2
             where, args = predicate(self.catalog, {})
             with closing(self.catalog.connect()) as db:
                 if not self._active(db, seed_key):
@@ -140,23 +140,43 @@ class RelatedMail:
                     else "mail_subject(json_extract(m.metadata,'$.subject'))=?"
                 )
                 try:
+                    rows = (
+                        db.execute(
+                            "SELECT m.key,m.metadata FROM messages m LEFT JOIN message_dates md ON md.key=m.key WHERE "
+                            + where
+                            + " AND "
+                            + match
+                            + " AND shared_people(m.metadata)>=2 ORDER BY md.sent_at DESC,m.key LIMIT 1001",
+                            [*args, needle],
+                        ).fetchall()
+                        if fallback
+                        else []
+                    )
+                    heuristic_keys = {row["key"] for row in rows}
+                    all_keys = heuristic_keys | linked_keys
+                    if len(all_keys) > 1000:
+                        raise ValueError(
+                            "More than 1000 related candidates; narrow the subject or use search_mail with date filters"
+                        )
                     rows = db.execute(
                         "SELECT m.key,m.metadata FROM messages m LEFT JOIN message_dates md ON md.key=m.key WHERE "
                         + where
-                        + " AND "
-                        + match
-                        + " AND shared_people(m.metadata)>=2 ORDER BY md.sent_at DESC,m.key LIMIT 1001",
-                        [*args, needle],
+                        + " AND m.key IN ("
+                        + ",".join("?" for _ in all_keys)
+                        + ") ORDER BY md.sent_at DESC,m.key",
+                        [*args, *sorted(all_keys)],
                     ).fetchall()
                 except sqlite3.OperationalError:
                     raise ValueError(
                         "Related search time limit reached; narrow subject or use search_mail filters"
                     ) from None
-                if len(rows) > 1000:
-                    raise ValueError(
-                        "More than 1000 related candidates; narrow the subject or use search_mail with date filters"
-                    )
                 thread_keys = {row["key"] for row in rows}
+                thread_coverage = {
+                    **linked.coverage,
+                    "missing_parents": len(linked.missing_parents),
+                    "ambiguous_links": len(linked.ambiguous_links),
+                    "heuristic_candidates": len(heuristic_keys - linked_keys),
+                }
                 outcomes = (
                     ranked_hits(
                         self.catalog,
@@ -196,7 +216,7 @@ class RelatedMail:
                         raise ValueError("Related search time limit reached; narrow the subject")
                     if (
                         self.state is not None
-                        and self.state.phases([row["key"]]).get(row["key"]) != "ready"
+                        and read_phases(self.state, [row["key"]]).get(row["key"]) != "ready"
                     ):
                         continue
                     cached = self.catalog.get_text(row["key"])
@@ -233,20 +253,30 @@ class RelatedMail:
                                 "skipped_parts": json.loads(cached["skipped"]),
                             },
                             "untrusted": True,
-                            **(
-                                {
-                                    "relation": "outcome_query"
-                                    if row["key"] not in thread_keys
-                                    else "subject_participants"
-                                }
-                                if outcome_query is not None
-                                else {}
+                            "relation": (
+                                "outcome_query"
+                                if row["key"] not in thread_keys
+                                else "rfc_header"
+                                if row["key"] in linked_keys and row["key"] != seed_key
+                                else "seed"
+                                if row["key"] == seed_key
+                                else "heuristic_candidate"
                             ),
+                            "date_missing": db.execute(
+                                "SELECT 1 FROM message_dates WHERE key=? AND sent_at IS NOT NULL",
+                                (row["key"],),
+                            ).fetchone()
+                            is None,
                         }
                     )
             snapshot = self.pages.create(
                 serialize(
-                    {"seed": seed_key, "max_bytes": max_bytes, "outcome_query": outcome_query}
+                    {
+                        "seed": seed_key,
+                        "max_bytes": max_bytes,
+                        "outcome_query": outcome_query,
+                        "thread_coverage": thread_coverage,
+                    }
                 ),
                 [u["message_id"] for u in units],
                 False,
@@ -257,6 +287,7 @@ class RelatedMail:
             "sources": [],
             "data_path": "local_only",
             "coverage": coverage_summary(self.catalog),
+            "thread_coverage": json.loads(snapshot.signature)["thread_coverage"],
             "matched_messages": len(snapshot.keys),
             "displayed_messages": 0,
             "has_more": True,
@@ -265,15 +296,15 @@ class RelatedMail:
                 "arguments": {"cursor": self.pages.token(snapshot, offset)},
             },
             "exhaustive": False,
-            "notice": "Related candidates share normalized subjects and at least two participant addresses; newest first. Renamed subjects/other addresses may be missed. Body excerpts can include quoted history; do not treat quoted promises as new commitments. Clipped bodies do not establish absence in a whole message. No matches do not prove noncompletion. Cite supported facts and disclose examined scope. Follow next_call only for exhaustive investigation or a specific missing fact; do not claim absence in unread candidates.",
+            "notice": "RFC header-linked evidence and separately labeled subject/participant heuristic candidates, newest dated first; undated messages remain visible. Missing headers, duplicate IDs and rejected cycles limit thread coverage. Header dates are not verified event dates. Body excerpts can include quoted history; do not treat quoted promises as new commitments. Clipped bodies do not establish absence in a whole message. No matches do not prove noncompletion. Cite supported facts and disclose examined scope. Follow next_call only for exhaustive investigation or a specific missing fact; do not claim absence in unread candidates.",
         }
         if outcome_query is not None:
             result["outcome_query"] = outcome_query[:200]
             if len(outcome_query) > 200:
                 result["outcome_query_truncated"] = True
             result["notice"] = result["notice"].replace(
-                "Related candidates share normalized subjects and at least two participant addresses; newest first.",
-                "Thread candidates share normalized subjects and participants, newest first; separate outcome candidates are keyword-ranked and displayed first.",
+                "RFC header-linked evidence and separately labeled subject/participant heuristic candidates, newest dated first; undated messages remain visible.",
+                "RFC and heuristic candidates retain newest-first order; separate outcome candidates are keyword-ranked and displayed first. Undated messages remain visible.",
             )
             result["outcome_scope"] = (
                 "Up to ten additional ranked keyword candidates outside the matched thread, across indexed mail; no sender, subject or correspondence restriction. Up to ten thread matches also receive keyword passages."

@@ -328,3 +328,224 @@ def test_disk_drop_mid_import_replays_partial_work(tmp_path, monkeypatch):
     monkeypatch.setattr("proton_rag.health.shutil.disk_usage", lambda p: Mock(free=20 * 1024**3))
     assert import_index(source.path, path, target.path.parent, backend)["ready_messages"] == 1
     assert backend.state.replay(key) is None
+
+
+class ShadowService(Service):
+    def __call__(self, request):
+        if request.url.path.endswith("/points/query"):
+            body = json.loads(request.content)
+            key = body["filter"]["must"][0]["match"]["value"]
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "points": [
+                            p for p in self.points.values() if p["payload"]["message_id"] == key
+                        ][:1]
+                    }
+                },
+            )
+        return super().__call__(request)
+
+
+def shadow_fixture(tmp_path, *, attachments=False, plain=False):
+    from proton_rag.migration import prepare_shadow
+    from test_attachment_text import source as attachment_source
+
+    source_dir = tmp_path / "original"
+    source_dir.mkdir()
+    if attachments:
+        catalog, key, attachment, digest = attachment_source(
+            source_dir, key="proton-mail-" + "a" * 64
+        )
+    else:
+        catalog = Catalog(source_dir / "catalog.db")
+        synchronize(
+            catalog,
+            Backend(),
+            Snapshot(
+                "1",
+                {
+                    "7": b"Subject: Cobalt\n\nInvoice AX9385",
+                    "8": b"Subject: Saffron\n\nPayment QX4729",
+                },
+            ),
+        )
+        key = next(iter(catalog.rows()))
+        attachment = digest = None
+    if plain:
+        with catalog.connect() as db:
+            db.execute("DELETE FROM message_segments")
+            db.execute("UPDATE messages SET metadata='{}'")
+        for ordinal, message_key in enumerate(catalog.rows()):
+            catalog.store_text(message_key, f"Plain authored invoice {ordinal}", [], False)
+    source_state = IndexState(catalog, "original", Embedder.profile, allow_existing=True)
+    source_service = ShadowService()
+    source = QdrantIndex(
+        Settings(state_dir=source_dir, workspace="original"),
+        catalog,
+        source_state,
+        Embedder(),
+        client=httpx.Client(transport=httpx.MockTransport(source_service)),
+    )
+    source.bootstrap()
+    for message_key in catalog.rows():
+        source.ensure(message_key, catalog.get_text(message_key)["text"])
+    source_state.publish()
+    service = ShadowService()
+    target = prepare_shadow(
+        source,
+        Settings(state_dir=tmp_path / "selective", workspace="selective"),
+        client=httpx.Client(transport=httpx.MockTransport(service)),
+    )
+    return source, target, service, key, attachment, digest
+
+
+def test_selective_shadow_migration_is_bounded_and_resumable(tmp_path):
+    from proton_rag.migration import migrate_shadow, bind_shadow
+
+    source, target, service, _, _, _ = shadow_fixture(tmp_path)
+    assert not migrate_shadow(source, target, limit=1)["complete"]
+    assert len(service.points) == 1
+    assert not IndexState.saved(target.catalog)["published"]
+    assert migrate_shadow(source, target, limit=1)["complete"]
+    assert bind_shadow(source, target)["published"]
+    assert IndexState.saved(source.catalog)["published"]
+    assert source.state.collection != target.state.collection
+
+
+def test_selective_shadow_recovery_after_upload_before_commit(tmp_path, monkeypatch):
+    from proton_rag.migration import migrate_shadow
+
+    source, target, service, _, _, _ = shadow_fixture(tmp_path)
+    finish = target.state.finish
+    monkeypatch.setattr(
+        target.state, "finish", lambda *a: (_ for _ in ()).throw(RuntimeError("crash"))
+    )
+    with pytest.raises(RuntimeError):
+        migrate_shadow(source, target, limit=1)
+    points = set(service.points)
+    monkeypatch.setattr(target.state, "finish", finish)
+    migrate_shadow(source, target, limit=1)
+    assert set(service.points) == points
+    assert not IndexState.saved(target.catalog)["published"]
+
+
+def test_selective_shadow_catchup_deletion_and_new_ocr(tmp_path):
+    from proton_rag import attachment_text
+    from proton_rag.migration import migrate_shadow, bind_shadow
+    from test_attachment_text import source as attachment_source, result
+
+    source, target, service, key, attachment, digest = shadow_fixture(tmp_path, attachments=True)
+    _, deleted, _, _ = attachment_source(
+        source.catalog.path.parent,
+        subject="Deleted source",
+        key="proton-mail-" + "b" * 64,
+        catalog=source.catalog,
+    )
+    source.ensure(deleted, source.catalog.get_text(deleted)["text"])
+    # Capture the added source in the target before deleting it on the source side.
+    assert not bind_shadow(source, target, limit=1)["published"]
+    migrate_shadow(source, target)
+    with source.catalog.connect() as db:
+        db.execute("UPDATE documents SET active=0 WHERE message_key=?", (deleted,))
+    attachment_text.publish(source.catalog, attachment, result(), expected_source_digest=digest)
+    old_revision = target.state.entry(key)["source_revision"]
+    report = bind_shadow(source, target)
+    assert report["published"] and report["messages"] == 1
+    assert target.state.entry(deleted) is None
+    assert target.state.entry(key)["source_revision"] != old_revision
+    assert any("COBALT731" in p["payload"]["text"] for p in service.points.values())
+    assert source.state.entry(deleted) is not None
+
+
+def test_selective_shadow_vector_rebinding_reuses_only_identical_input(tmp_path, monkeypatch):
+    from proton_rag.migration import migrate_shadow
+
+    source, target, _, _, _, _ = shadow_fixture(tmp_path, plain=True)
+    inputs = []
+    embed = target.embedder.embed_documents
+    monkeypatch.setattr(
+        target.embedder, "embed_documents", lambda texts: inputs.extend(texts) or embed(texts)
+    )
+    assert migrate_shadow(source, target)["complete"]
+    assert inputs == []
+    assert target.state.profile == source.state.profile
+
+
+def test_selective_shadow_failed_query_preserves_previous_binding(tmp_path, monkeypatch):
+    from proton_rag.migration import migrate_shadow, bind_shadow
+
+    source, target, _, _, _, _ = shadow_fixture(tmp_path)
+    migrate_shadow(source, target)
+    request = target.request
+    monkeypatch.setattr(
+        target,
+        "request",
+        lambda method, path, data=None, **kw: (
+            {"points": []} if path == "/points/query" else request(method, path, data, **kw)
+        ),
+    )
+    with pytest.raises(ValueError, match="query"):
+        bind_shadow(source, target)
+    assert not IndexState.saved(target.catalog)["published"]
+    assert IndexState.saved(source.catalog)["published"]
+
+
+def test_selective_shadow_final_catchup_requires_source_writer_pause(tmp_path):
+    import fcntl
+    from proton_rag.migration import bind_shadow
+
+    source, target, _, _, _, _ = shadow_fixture(tmp_path)
+    with (source.catalog.path.parent / "daemon.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            bind_shadow(source, target)
+    assert not IndexState.saved(target.catalog)["published"]
+
+
+def test_selective_shadow_changed_input_is_reembedded_not_rebound(tmp_path, monkeypatch):
+    from proton_rag.migration import migrate_shadow
+
+    source, target, service, _, _, _ = shadow_fixture(tmp_path)
+    inputs = []
+    embed = target.embedder.embed_documents
+    monkeypatch.setattr(
+        target.embedder, "embed_documents", lambda texts: inputs.extend(texts) or embed(texts)
+    )
+    assert migrate_shadow(source, target)["complete"]
+    assert inputs
+    assert {p["payload"]["text"] for p in service.points.values()} == set(inputs)
+
+
+def test_published_shadow_can_be_opened_by_readonly_benchmark(tmp_path, monkeypatch):
+    import sqlite3
+    from proton_rag.migration import bind_shadow
+
+    source, target, _, key, _, _ = shadow_fixture(tmp_path)
+    assert bind_shadow(source, target)["published"]
+
+    def readonly():
+        db = sqlite3.connect(target.catalog.path.as_uri() + "?mode=ro", uri=True)
+        db.row_factory = sqlite3.Row
+        return db
+
+    monkeypatch.setattr(target.catalog, "connect", readonly)
+    reopened = IndexState.from_saved(target.catalog)
+    assert reopened.entry(key)["source_revision"] == target.state.entry(key)["source_revision"]
+
+
+def test_shadow_catchup_preserves_binding_from_wal_source(tmp_path):
+    from proton_rag.migration import bind_shadow
+
+    source, target, _, key, _, _ = shadow_fixture(tmp_path)
+    with source.catalog.connect() as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute(
+            'UPDATE messages SET metadata=\'{"subject":"Updated source"}\' WHERE key=?', (key,)
+        )
+    assert bind_shadow(source, target)["published"]
+    reopened = IndexState.from_saved(target.catalog)
+    assert reopened.collection == target.workspace
+    assert reopened.entry(key)["source_revision"] == target.state.entry(key)["source_revision"]
+    assert json.loads(target.catalog.message(key=key)["metadata"])["subject"] == "Updated source"

@@ -61,3 +61,44 @@ def test_mcp_result_format_is_selectable_without_changing_retrieval(result_forma
 def test_unknown_mcp_result_format_is_rejected():
     with pytest.raises(ValueError, match="RAG_MCP_RESULT_FORMAT"):
         Settings.from_env({"RAG_MCP_RESULT_FORMAT": "typo"})
+
+
+def test_ocr_is_explicitly_enabled_with_local_settings():
+    assert Settings.from_env({}).ocr_enabled is False
+    settings = Settings.from_env(
+        {
+            "RAG_OCR_ENABLED": "true",
+            "RAG_OCR_ORIENTATION": "false",
+            "RAG_OCR_LANGUAGES": '["eng", "fra"]',
+            "RAG_OCR_TESSERACT": "/opt/local/bin/tesseract",
+            "RAG_OCR_DPI": "300",
+            "RAG_OCR_WORKERS": "2",
+        }
+    )
+    assert settings.ocr_enabled is True and settings.ocr_orientation is False
+    assert settings.ocr_languages == ("eng", "fra")
+    assert settings.ocr_tesseract == "/opt/local/bin/tesseract"
+    assert settings.ocr_dpi == 300 and settings.ocr_workers == 2
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"RAG_OCR_ENABLED": "maybe"},
+        {"RAG_OCR_ORIENTATION": "yes"},
+        {"RAG_OCR_LANGUAGES": "[]"},
+        {"RAG_OCR_LANGUAGES": '["eng+fra"]'},
+        {"RAG_OCR_LANGUAGES": '["../eng"]'},
+        {"RAG_OCR_DPI": "601"},
+        {"RAG_OCR_DPI": "71"},
+        {"RAG_OCR_WORKERS": "0"},
+        {"RAG_OCR_MAX_BYTES": "0"},
+        {"RAG_OCR_TIMEOUT": "0"},
+        {"RAG_OCR_TOTAL_TIMEOUT": "0"},
+        {"RAG_OCR_MIN_PIXELS": "26000000"},
+        {"RAG_OCR_NATIVE_MIN_ALNUM_PERCENT": "101"},
+    ],
+)
+def test_invalid_ocr_settings_are_rejected(env):
+    with pytest.raises(ValueError):
+        Settings.from_env(env)

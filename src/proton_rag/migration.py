@@ -2,12 +2,14 @@
 
 import argparse
 from collections import defaultdict
-from dataclasses import asdict
+from contextlib import closing
+from dataclasses import asdict, replace
 import hashlib
 import json
 import os
 from pathlib import Path
 import sqlite3
+import tempfile
 from .catalog import Catalog
 from .config import Settings
 from .embeddings import EmbeddingProfile, Ollama, validate_vector, model_digest
@@ -25,7 +27,7 @@ def clone_catalog(source, target):
     with target.open("xb"):
         target.chmod(0o600)
     try:
-        with readonly(source) as src, sqlite3.connect(target) as dst:
+        with closing(readonly(source)) as src, closing(sqlite3.connect(target)) as dst:
             src.backup(dst)
     except BaseException:
         target.unlink(missing_ok=True)
@@ -342,6 +344,296 @@ def _bind_target(source_catalog, target_catalog, backend):
     return report
 
 
+def _shadow_identity(source, target):
+    if source.catalog.path.resolve() == target.catalog.path.resolve():
+        raise ValueError("Shadow migration requires an independent catalog")
+    if source.workspace == target.workspace:
+        raise ValueError("Shadow migration requires an independent collection")
+    if source.state.profile != target.state.profile:
+        raise ValueError("Shadow migration requires the identical embedding profile")
+    saved = IndexState.saved(source.catalog)
+    if not saved or not saved["published"] or saved["binding"] != source.state.binding:
+        raise ValueError("Source pair must have a published binding")
+    if source.catalog.namespace != target.catalog.namespace:
+        raise ValueError("Shadow catalog namespace differs from source")
+    from .search_documents import POLICY_VERSION
+
+    if target.state.binding.get("policy_version") != POLICY_VERSION:
+        raise ValueError("Shadow target must use the selective representation policy")
+    return json.dumps(
+        {"source": str(source.catalog.path.resolve()), "binding": source.state.binding},
+        sort_keys=True,
+    )
+
+
+def _record_shadow(source, target):
+    identity = _shadow_identity(source, target)
+    with target.catalog.connect() as db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS shadow_migration "
+            "(id INTEGER PRIMARY KEY CHECK(id=1), identity TEXT NOT NULL)"
+        )
+        row = db.execute("SELECT identity FROM shadow_migration WHERE id=1").fetchone()
+        if row and row[0] != identity:
+            raise ValueError("Shadow migration source binding changed")
+        db.execute("INSERT OR IGNORE INTO shadow_migration VALUES (1,?)", (identity,))
+    if IndexState.saved(target.catalog)["published"]:
+        raise ValueError("Published shadow targets cannot be rewritten by migration")
+
+
+def prepare_shadow(source, settings, *, client=None):
+    """Clone one SQLite snapshot, retaining the source pair as the recovery binding."""
+    from .search_documents import POLICY_VERSION
+
+    path = settings.state_dir / "catalog.db"
+    if path.resolve() == source.catalog.path.resolve() or settings.workspace == source.workspace:
+        raise ValueError("Shadow migration requires a distinct state directory and collection")
+    settings.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with exclusive_state(settings.state_dir):
+        fresh = not path.exists()
+        if fresh:
+            require_space(settings, extra=source.catalog.path.stat().st_size * 2)
+            fd, name = tempfile.mkstemp(prefix=".shadow-initial-", dir=settings.state_dir)
+            os.close(fd)
+            stage = Path(name)
+            stage.unlink()
+            try:
+                clone_catalog(source.catalog.path, stage)
+                with closing(sqlite3.connect(stage)) as db, db:
+                    # Atomic rename must not leave committed schema in a WAL sidecar.
+                    db.execute("PRAGMA journal_mode=DELETE")
+                    for table in (
+                        "index_binding",
+                        "index_messages",
+                        "index_replay",
+                        "index_stale_points",
+                        "migration_source",
+                    ):
+                        db.execute(f'DROP TABLE IF EXISTS "{table}"')
+                os.replace(stage, path)
+            finally:
+                stage.unlink(missing_ok=True)
+        catalog = Catalog(path)
+        state = IndexState(
+            catalog,
+            settings.workspace,
+            source.state.profile,
+            allow_existing=True,
+            policy_version=POLICY_VERSION,
+        )
+        target = QdrantIndex(
+            settings,
+            catalog,
+            state,
+            source.embedder,
+            client=client,
+            key=os.environ.get("QDRANT_API_KEY", ""),
+        )
+        if fresh:
+            # Even an empty clone must remain staged until final verification.
+            with catalog.connect() as db:
+                db.execute("UPDATE index_binding SET published=0 WHERE id=1")
+        _record_shadow(source, target)
+        target.bootstrap()
+        return target
+
+
+def _refresh_shadow_snapshot(source, target):
+    """Atomically replace source state, carrying target-only commit records forward."""
+    with closing(target.catalog.connect()) as prior:
+        # This staged pair has no supported readers/writers during catch-up.
+        # Refuse a busy journal rather than pairing a replacement file with old WAL.
+        prior.execute("PRAGMA journal_mode=DELETE")
+    require_space(target.settings, extra=source.catalog.path.stat().st_size * 2)
+    fd, name = tempfile.mkstemp(prefix=".shadow-catchup-", dir=target.catalog.path.parent)
+    os.close(fd)
+    stage = Path(name)
+    stage.unlink()
+    try:
+        clone_catalog(source.catalog.path, stage)
+        with closing(sqlite3.connect(stage)) as db, db:
+            db.execute("PRAGMA journal_mode=DELETE")
+            db.execute("ATTACH DATABASE ? AS prior", (str(target.catalog.path),))
+            db.execute("BEGIN IMMEDIATE")
+            for table in (
+                "index_binding",
+                "index_messages",
+                "index_replay",
+                "index_stale_points",
+                "shadow_migration",
+                "migration_source",
+            ):
+                db.execute(f'DROP TABLE IF EXISTS main."{table}"')
+                schema = db.execute(
+                    "SELECT sql FROM prior.sqlite_master WHERE type='table' AND name=?",
+                    (table,),
+                ).fetchone()
+                if schema:
+                    db.execute(schema[0])
+                    db.execute(f'INSERT INTO main."{table}" SELECT * FROM prior."{table}"')
+                    for (index_sql,) in db.execute(
+                        "SELECT sql FROM prior.sqlite_master "
+                        "WHERE type='index' AND tbl_name=? AND sql IS NOT NULL",
+                        (table,),
+                    ).fetchall():
+                        db.execute(index_sql)
+            for name in ("workspace", "runtime"):
+                db.execute("DELETE FROM catalog_settings WHERE name=?", (name,))
+                db.execute(
+                    "INSERT INTO catalog_settings SELECT * FROM prior.catalog_settings WHERE name=?",
+                    (name,),
+                )
+            db.commit()
+        os.replace(stage, target.catalog.path)
+    finally:
+        stage.unlink(missing_ok=True)
+
+
+def _shadow_messages(target):
+    with target.catalog.connect() as db:
+        return list(
+            db.execute(
+                "SELECT DISTINCT m.key,t.text FROM messages m "
+                "JOIN documents d ON d.message_key=m.key AND d.active=1 "
+                "LEFT JOIN message_text t ON t.key=m.key ORDER BY m.key"
+            )
+        )
+
+
+def _migrate_shadow(source, target, limit):
+    from .search_documents import load
+
+    _record_shadow(source, target)
+    messages = _shadow_messages(target)
+    active = {row[0] for row in messages}
+    with target.catalog.connect() as db:
+        stale = [r[0] for r in db.execute("SELECT key FROM index_messages") if r[0] not in active]
+    target.remove(stale)
+    processed = skipped = missing = pending = 0
+    for key, text in messages:
+        if text is None:
+            missing += 1
+            continue
+        document = load(target.catalog, key)
+        entry = target.state.entry(key)
+        if (
+            entry
+            and entry["phase"] == "ready"
+            and entry.get("source_revision") == document.source_revision
+        ):
+            target.verify_message(key)
+            skipped += 1
+            continue
+        if limit is not None and processed >= limit:
+            pending += 1
+            continue
+        require_space(target.settings)
+        target.ensure(key, text, reuse_from=source)
+        processed += 1
+    report = {
+        "processed_messages": processed,
+        "ready_messages": processed + skipped,
+        "skipped_messages": skipped,
+        "pending_messages": pending,
+        "missing_text_messages": missing,
+        "removed_messages": len(stale),
+        "complete": not pending and not missing,
+    }
+    save_report(target.catalog.path.parent / "shadow-progress.json", report)
+    return report
+
+
+def migrate_shadow(source, target, *, limit=None):
+    """Bounded resumable work on the captured snapshot; no source writer pause."""
+    if limit is not None and limit < 1:
+        raise ValueError("Migration limit must be positive")
+    with exclusive_state(target.catalog.path.parent):
+        return _migrate_shadow(source, target, limit)
+
+
+def verify_shadow(source, target):
+    """Verify source membership, revisions, provenance and backend query support."""
+    from .search_documents import load
+
+    _shadow_identity(source, target)
+    if fingerprint(source.catalog.path) != fingerprint(target.catalog.path):
+        raise ValueError("Shadow source state changed; final catch-up is required")
+    messages = _shadow_messages(target)
+    active = {row[0] for row in messages}
+    with target.catalog.connect() as db:
+        manifests = {r[0] for r in db.execute("SELECT key FROM index_messages")}
+    if manifests != active:
+        raise ValueError("Shadow manifest membership differs from active sources")
+    chunks = queries = 0
+    for key, text in messages:
+        entry = target.state.entry(key)
+        document = load(target.catalog, key)
+        if (
+            text is None
+            or not entry
+            or entry["phase"] != "ready"
+            or (
+                entry["text_hash"] != hashlib.sha256(text.encode()).hexdigest()
+                or entry.get("source_revision") != document.source_revision
+            )
+        ):
+            raise ValueError("Shadow message revision is not complete")
+        target.verify_message(key)
+        chunks += len(entry["points"])
+        if entry["points"] and queries < 8:
+            point = entry["points"][0]
+            records = target.request(
+                "POST",
+                "/points",
+                {
+                    "ids": [point["id"]],
+                    "with_vector": True,
+                    "with_payload": False,
+                },
+            )
+            vector = validate_vector(records[0]["vector"]["dense"], target.state.profile.dimension)
+            result = target.request(
+                "POST",
+                "/points/query",
+                {
+                    "query": vector,
+                    "using": "dense",
+                    "filter": target._filter(key),
+                    "limit": 1,
+                    "with_payload": True,
+                },
+            )
+            hits = result.get("points", [])
+            if not hits or hits[0].get("payload", {}).get("message_id") != key:
+                raise ValueError("Shadow representative query did not resolve its source")
+            queries += 1
+    if target.request("POST", "/points/count", {"exact": True})["count"] != chunks:
+        raise ValueError("Shadow collection has unexplained points")
+    return {"ready": True, "messages": len(messages), "chunks": chunks, "queries": queries}
+
+
+def bind_shadow(source, target, *, limit=None):
+    """Publish only a verified pair while source/OCR and target writers are paused."""
+    if limit is not None and limit < 1:
+        raise ValueError("Migration limit must be positive")
+    with exclusive_state(source.catalog.path.parent), exclusive_state(target.catalog.path.parent):
+        _record_shadow(source, target)
+        _refresh_shadow_snapshot(source, target)
+        progress = _migrate_shadow(source, target, limit)
+        if not progress["complete"]:
+            return {**progress, "published": False}
+        report = verify_shadow(source, target)
+        with target.catalog.connect() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO catalog_settings VALUES ('workspace',?)",
+                (target.workspace,),
+            )
+            db.execute("UPDATE index_binding SET published=1 WHERE id=1")
+        report["published"] = True
+        save_report(target.catalog.path.parent / "shadow-binding.json", report)
+        return report
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -351,10 +643,21 @@ def main():
         help="With --rebuild, explicitly bind a fresh target to the currently installed configured model",
     )
     parser.add_argument(
-        "command", choices=["audit", "import", "verify", "bind", "verify-embeddings"]
+        "command",
+        choices=[
+            "audit",
+            "import",
+            "verify",
+            "bind",
+            "verify-embeddings",
+            "shadow-import",
+            "shadow-verify",
+            "shadow-bind",
+        ],
     )
     parser.add_argument("--source-catalog", type=Path, required=True)
-    parser.add_argument("--export", type=Path, required=True)
+    parser.add_argument("--export", type=Path)
+    parser.add_argument("--limit", type=int, help="Maximum messages processed in this invocation")
     parser.add_argument("--backend-db", type=Path)
     parser.add_argument(
         "--rebuild",
@@ -369,6 +672,47 @@ def main():
     args = parser.parse_args()
     try:
         settings = Settings.from_env()
+        if args.command.startswith("shadow-"):
+            if args.target_profile_current or args.rebuild or args.export:
+                raise ValueError("Shadow migration uses the saved source embedding profile")
+            source_catalog = Catalog(args.source_catalog)
+            source_state = IndexState.from_saved(source_catalog)
+            source_settings = replace(
+                settings,
+                state_dir=args.source_catalog.resolve().parent,
+                workspace=source_state.collection,
+            )
+            embedder = Ollama(
+                settings.ollama_url,
+                source_state.profile,
+                settings.embedding_timeout,
+            )
+            source = QdrantIndex(
+                source_settings,
+                source_catalog,
+                source_state,
+                embedder,
+                key=os.environ.get("QDRANT_API_KEY", ""),
+            )
+            source.bootstrap(create=False)
+            if args.command != "shadow-import" and not (settings.state_dir / "catalog.db").exists():
+                raise ValueError("Build the shadow target before verification")
+            target_backend = prepare_shadow(source, settings)
+            if args.command == "shadow-import":
+                report = migrate_shadow(source, target_backend, limit=args.limit)
+            elif args.command == "shadow-bind":
+                report = bind_shadow(source, target_backend, limit=args.limit)
+            else:
+                with (
+                    exclusive_state(source.catalog.path.parent),
+                    exclusive_state(settings.state_dir),
+                ):
+                    report = verify_shadow(source, target_backend)
+            save_report(settings.state_dir / ("migration-" + args.command + ".json"), report)
+            print(json.dumps(report))
+            return
+        if args.export is None:
+            raise ValueError("Legacy migration commands require --export")
         if args.command == "audit":
             data = audit(args.source_catalog, args.export, backend_database=args.backend_db)
             print(

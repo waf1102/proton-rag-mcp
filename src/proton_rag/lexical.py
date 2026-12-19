@@ -9,6 +9,7 @@ import time
 from contextlib import closing
 from .index_state import exclusive_state
 from .config import Settings
+from . import attachment_text
 
 
 CORRESPONDENCE_SCOPE = "Reply/forward subjects or Sent membership; other mail excluded."
@@ -116,9 +117,12 @@ def predicate(catalog, filters):
         clauses.append(CORRESPONDENCE_CLAUSE)
     with catalog.connect() as db:
         bound = db.execute("SELECT 1 FROM sqlite_master WHERE name='index_messages'").fetchone()
+        from .index_state import committed_clause
+
+        committed = committed_clause(db)
     if bound:
         clauses.append(
-            "EXISTS(SELECT 1 FROM index_messages im WHERE im.key=m.key AND im.phase='ready')"
+            "EXISTS(SELECT 1 FROM index_messages im WHERE im.key=m.key AND " + committed + ")"
         )
     for field, op in [("sent_after", ">="), ("sent_before", "<")]:
         if filters.get(field) is not None:
@@ -138,10 +142,21 @@ def predicate(catalog, filters):
     return " AND ".join(clauses), args
 
 
-def candidates(catalog, query, filters, *, exact=True, max_bytes=64 * 1024 * 1024):
+def candidates(
+    catalog,
+    query,
+    filters,
+    *,
+    exact=True,
+    max_bytes=64 * 1024 * 1024,
+    scan_seconds=10,
+    clock=time.monotonic,
+):
     if exact and not status(catalog)["lexical_ready"]:
         raise ValueError("Exact search unavailable until lexical backfill completes")
     where, args = predicate(catalog, filters)
+    source_where, source_args = where, list(args)
+    deadline = clock() + scan_seconds
     join = " JOIN mail_fts ON mail_fts.rowid=m.rowid" if exact else ""
     if exact and query.strip():
         where += " AND mail_fts MATCH ?"
@@ -155,16 +170,46 @@ def candidates(catalog, query, filters, *, exact=True, max_bytes=64 * 1024 * 102
         + " ORDER BY "
         + order
     )
-    ids, size = [], 0
+    ids, size, seen = [], 0, set()
     try:
         with catalog.connect() as db:
             register_correspondence(db)
+            db.set_progress_handler(lambda: int(clock() >= deadline), 1000)
             for row in db.execute(sql, args):
+                if clock() >= deadline:
+                    raise ValueError("Exact search time limit reached; narrow the query or filters")
                 size += len(row[0].encode())
                 if size > max_bytes:
                     raise ValueError("Search snapshot exceeds memory limit; narrow the filters")
                 ids.append(row[0])
-    except sqlite3.OperationalError:
+                seen.add(row[0])
+            if exact and query.strip():
+                for source in attachment_text.search_rows(
+                    catalog, query=query, clock=clock, deadline=deadline
+                ):
+                    key = source["parent_message_id"]
+                    if key in seen:
+                        continue
+                    if (
+                        db.execute(
+                            "SELECT 1 FROM messages m LEFT JOIN message_dates md ON md.key=m.key WHERE "
+                            + source_where
+                            + " AND m.key=?",
+                            [*source_args, key],
+                        ).fetchone()
+                        is None
+                    ):
+                        continue
+                    size += len(key.encode())
+                    if size > max_bytes:
+                        raise ValueError("Search snapshot exceeds memory limit; narrow the filters")
+                    ids.append(key)
+                    seen.add(key)
+    except sqlite3.OperationalError as error:
+        if "interrupt" in str(error):
+            raise ValueError(
+                "Exact search time limit reached; narrow the query or filters"
+            ) from None
         raise ValueError(
             "Invalid exact query; use FTS5 terms, quoted phrases, AND, OR or NOT"
         ) from None
@@ -186,6 +231,34 @@ def previews(catalog, keys, query):
             }
     except sqlite3.OperationalError:
         return {}
+
+
+def attachment_previews(catalog, keys, query):
+    """One version-bound page per canonical message, without changing body offsets."""
+    if not keys or not query.strip():
+        return {}
+    result = {}
+    for source in attachment_text.search_rows(catalog, query=query, message_ids=keys):
+        result.setdefault(source["parent_message_id"], source)
+    return result
+
+
+def eligible(catalog, keys, selected):
+    """Recheck only this continuation page against the original metadata filters."""
+    if not keys:
+        return set()
+    where, args = predicate(catalog, selected)
+    with catalog.connect() as db:
+        register_correspondence(db)
+        return {
+            row[0]
+            for row in db.execute(
+                "SELECT m.key FROM messages m LEFT JOIN message_dates md ON md.key=m.key WHERE "
+                + where
+                + " AND m.key IN (SELECT value FROM json_each(?))",
+                [*args, json.dumps(keys)],
+            )
+        }
 
 
 def ranked_hits(
@@ -227,6 +300,24 @@ def ranked_hits(
                 raise ValueError(
                     "Exact candidate search time limit reached; narrow the query or filters"
                 )
+            from .index_state import IndexState
+
+            saved = IndexState.saved(catalog)
+            attachment_rows = []
+            if saved and saved["binding"].get("policy_version"):
+                attachment_rows = db.execute(
+                    "SELECT m.key,s.source_id,snippet(attachment_text_fts,1,'','','…',64) AS text "
+                    "FROM messages m JOIN attachment_text_sources s ON s.message_key=m.key "
+                    "JOIN attachments a ON a.id=s.attachment_id "
+                    "JOIN ocr_artifacts p ON p.id=s.artifact_id "
+                    "JOIN attachment_text_fts ON attachment_text_fts.source_id=s.source_id "
+                    "LEFT JOIN message_dates md ON md.key=m.key WHERE "
+                    + where
+                    + " AND s.current=1 AND m.digest=s.source_digest "
+                    "AND a.content_hash=p.content_hash AND attachment_text_fts MATCH ? "
+                    "ORDER BY bm25(attachment_text_fts),m.key,p.page_number LIMIT ?",
+                    [*args, query, limit],
+                ).fetchall()
     except sqlite3.OperationalError as error:
         if "interrupt" in str(error):
             raise ValueError(
@@ -235,13 +326,29 @@ def ranked_hits(
         raise ValueError(
             "Invalid exact query; use FTS5 terms, quoted phrases, AND, OR or NOT"
         ) from None
-    return [
+    body_hits = [
         {
             "text": row["text"].replace("\x01", "").replace("\x02", "")[:1600],
             "metadata": {"docSource": row["key"]},
         }
         for row in rows
     ]
+    page_hits = [
+        {
+            "text": row["text"],
+            "metadata": {"docSource": row["key"], "attachment_source_id": row["source_id"]},
+        }
+        for row in attachment_rows
+    ]
+    from itertools import zip_longest
+
+    result, seen = [], set()
+    for pair in zip_longest(body_hits, page_hits):
+        for hit in pair:
+            if hit is not None and hit["metadata"]["docSource"] not in seen:
+                seen.add(hit["metadata"]["docSource"])
+                result.append(hit)
+    return result[:limit]
 
 
 def main():

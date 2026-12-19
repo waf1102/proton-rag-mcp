@@ -8,6 +8,7 @@ import zipfile
 from email import policy
 from email.parser import BytesParser
 from html.parser import HTMLParser
+import re
 from .config import Settings
 
 MAX_RAW = Settings().max_message_bytes
@@ -107,7 +108,85 @@ def parse(raw, settings=None):
     }
 
 
-def _worker(raw, pipe, settings):
+def parse_source(raw, settings=None):
+    """Read MIME provenance only; never invoke document/text extraction."""
+    settings = settings or Settings()
+    if len(raw) > settings.max_message_bytes:
+        return {"source_error": "message_size"}
+    msg = BytesParser(policy=policy.default).parsebytes(raw)
+    parts = []
+    pending = [(msg, "1")]
+    while pending:
+        part, identity = pending.pop()
+        if len(parts) >= settings.max_parts:
+            return {"source_error": "part_count"}
+        parts.append((part, identity))
+        if part.is_multipart():
+            children = list(part.iter_parts())
+            pending.extend(
+                (child, f"{identity}.{i}") for i, child in reversed(list(enumerate(children, 1)))
+            )
+
+    def identifiers(name):
+        found = []
+        for header in msg.get_all(name, []):
+            for value in re.findall(r"<([^<>\s]+@[^<>\s]+)>", str(header)):
+                # Local parts are case-sensitive; domains are not.
+                local, domain = value.rsplit("@", 1)
+                normalized = f"<{local}@{domain.casefold()}>"
+                if normalized not in found:
+                    found.append(normalized)
+        return found
+
+    attachments = []
+    for part, identity in parts:
+        if part.is_multipart():
+            continue
+        kind = part.get_content_type()
+        filename = part.get_filename()
+        disposition = part.get_content_disposition()
+        explicit = disposition == "attachment" or bool(filename)
+        supported = kind in ("application/pdf", "image/png", "image/jpeg", "image/tiff")
+        standalone = part is msg and disposition != "inline" and not part.get("Content-ID")
+        eligible = supported and (
+            explicit or standalone or (kind == "application/pdf" and disposition != "inline")
+        )
+        if not (explicit or supported):
+            continue
+        payload = part.get_payload(decode=True) if eligible else None
+        attachments.append(
+            {
+                "mime_part": identity,
+                "filename": str(filename) if filename else None,
+                "media_type": kind,
+                "content": payload,
+                "retention_status": (
+                    "retained" if payload is not None else "unavailable" if eligible else "skipped"
+                ),
+                "reason": None
+                if eligible and payload is not None
+                else (
+                    "payload_unavailable"
+                    if eligible
+                    else "inline_image_policy"
+                    if supported
+                    else "unsupported_media"
+                ),
+            }
+        )
+    ids = identifiers("Message-ID")
+    return {
+        "headers": {
+            "rfc_message_id": ids[0] if ids else None,
+            "references": identifiers("References"),
+            "in_reply_to": identifiers("In-Reply-To"),
+        },
+        "attachments": attachments,
+        "source_error": "mime_defects" if any(part.defects for part, _ in parts) else None,
+    }
+
+
+def _worker(raw, pipe, settings, source_only=False):
     try:
         # Third-party parsers must not put private document fragments in diagnostics.
         sink = os.open(os.devnull, os.O_WRONLY)
@@ -116,19 +195,19 @@ def _worker(raw, pipe, settings):
         os.close(sink)
         resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024,) * 2)
         resource.setrlimit(resource.RLIMIT_CPU, (5, 5))
-        pipe.send(parse(raw, settings))
+        pipe.send(parse_source(raw, settings) if source_only else parse(raw, settings))
     except BaseException:
         pipe.send({"text": "", "skipped": ["parse_failed"]})
     finally:
         pipe.close()
 
 
-def extract(raw, timeout=None, settings=None):
+def extract(raw, timeout=None, settings=None, *, source_only=False):
     settings = settings or Settings()
     timeout = timeout or settings.parser_timeout
     ctx = multiprocessing.get_context("spawn")
     receive, send = ctx.Pipe(duplex=False)
-    process = ctx.Process(target=_worker, args=(raw, send, settings), daemon=True)
+    process = ctx.Process(target=_worker, args=(raw, send, settings, source_only), daemon=True)
     process.start()
     send.close()
     try:

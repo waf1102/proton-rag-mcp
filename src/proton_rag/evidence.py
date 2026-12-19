@@ -10,8 +10,11 @@ from urllib.parse import quote, unquote, urlsplit
 
 import regex
 
+from . import attachment_text
+from .ocr import policy_version
 from .lexical import predicate, register_correspondence, CORRESPONDENCE_SCOPE
 from .retrieval import Pages, coverage_summary, serialize, wire_size
+from .index_state import read_phases
 
 
 DEFAULT_BYTES = 16000
@@ -138,11 +141,13 @@ class Evidence:
         scan_seconds=10,
         regex_seconds=0.1,
         max_memory=64 * 1024 * 1024,
+        settings=None,
         ttl=600,
     ):
         self.catalog, self.state = catalog, state
         self.clock, self.scan_seconds, self.regex_seconds = clock, scan_seconds, regex_seconds
         self.pages = Pages(clock=clock, ttl=ttl, max_bytes=max_memory)
+        self.settings = settings
 
     def scan(self, pattern, selected, message_ids=None, context=2):
         if not pattern or len(pattern) > 4000:
@@ -173,7 +178,7 @@ class Evidence:
             "LEFT JOIN message_text t ON t.key=m.key WHERE " + where + " ORDER BY m.key"
         )
         deadline = self.clock() + self.scan_seconds
-        units, scanned, missing, matched, size = [], 0, 0, 0, 0
+        units, scanned, missing, matched, size = [], set(), set(), set(), 0
         priorities = {}
         try:
             with closing(self.catalog.connect()) as db:
@@ -192,7 +197,26 @@ class Evidence:
                 bound = db.execute(
                     "SELECT 1 FROM sqlite_master WHERE name='index_messages'"
                 ).fetchone()
-                for row in db.execute(sql, args):
+
+                def source_rows():
+                    for message in db.execute(sql, args):
+                        yield dict(message)
+                        for page in attachment_text.search_rows(
+                            self.catalog,
+                            message_ids=[message["key"]],
+                            clock=self.clock,
+                            deadline=deadline,
+                            max_bytes=self.pages.max_bytes,
+                        ):
+                            yield {
+                                **dict(message),
+                                "text": page["text"],
+                                "skipped": "[]",
+                                "truncated": bool(page.get("truncation", False)),
+                                "attachment": page,
+                            }
+
+                for row in source_rows():
                     if self.clock() >= deadline:
                         raise ValueError(
                             "Evidence scan time limit reached; narrow filters or message_ids"
@@ -200,13 +224,17 @@ class Evidence:
                     if (
                         not bound
                         and self.state is not None
-                        and self.state.phases([row["key"]]).get(row["key"]) != "ready"
+                        and read_phases(self.state, [row["key"]]).get(row["key"]) != "ready"
                     ):
                         continue
                     if row["text"] is None:
-                        missing += 1
+                        missing.add(row["key"])
                         continue
-                    scanned += 1
+                    scanned.add(row["key"])
+                    if len(row["text"]) > MAX_MESSAGE_CHARS:
+                        raise ValueError(
+                            "Attachment exceeds scan size limit; narrow filters or read_attachment_text"
+                        )
                     message_deadline = min(deadline, self.clock() + self.regex_seconds)
                     found, clipped = passages(
                         row["text"],
@@ -265,6 +293,36 @@ class Evidence:
                         "context_clipped": clipped,
                         "untrusted": True,
                     }
+                    if row.get("attachment"):
+                        page = row["attachment"]
+                        warnings = list(page["warnings"])
+                        if self.settings is not None:
+                            if not self.settings.ocr_enabled:
+                                warnings.append(
+                                    "OCR processing is disabled; stored attachment text remains readable"
+                                )
+                            if page["policy_version"] != policy_version(
+                                self.settings, page["engine_version"]
+                            ):
+                                warnings.append(
+                                    "Stored processing policy differs from current OCR settings"
+                                )
+                        page = {**page, "warnings": warnings}
+                        source["citation"] = page["citation"]
+                        source["source_id"] = page["source_id"]
+                        source["provenance"] = {
+                            field: page[field]
+                            for field in (
+                                "attachment_name",
+                                "page_number",
+                                "method",
+                                "policy_version",
+                                "warnings",
+                            )
+                        }
+                        source["provenance"]["notice"] = (
+                            "Unverified attachment transcription; offsets are not message-body offsets."
+                        )
                     # Fixed small units let an opaque offset paginate even a huge regex match.
                     for passage_index, passage in enumerate(found):
                         for start in range(0, max(1, len(passage)), 500):
@@ -279,7 +337,7 @@ class Evidence:
                                     "Evidence snapshot exceeds memory limit; narrow pattern or filters"
                                 )
                             units.append(unit)
-                    matched += 1
+                    matched.add(row["key"])
         except sqlite3.OperationalError as error:
             if "interrupt" in str(error):
                 raise ValueError(
@@ -291,9 +349,9 @@ class Evidence:
             raise ValueError("Evidence scan time limit reached; narrow filters or message_ids")
         return {
             "units": units,
-            "searched_messages": scanned,
-            "unavailable_messages": missing,
-            "matched_messages": matched,
+            "searched_messages": len(scanned),
+            "unavailable_messages": len(missing - scanned),
+            "matched_messages": len(matched),
         }
 
     def query(
@@ -344,7 +402,7 @@ class Evidence:
             "displayed_messages": 0,
             "has_more": False,
             "next_call": None,
-            "notice": "Cached-text regex scan complete; only displayed passages support this answer. Header dates are not event dates. Skipped attachments and uncached mail are outside this search.",
+            "notice": "Cached message and published attachment text scan complete; only displayed passages support this answer. OCR is unverified transcription. Header dates are not event dates; unavailable attachments and uncached mail are outside this search.",
         }
         where, args = predicate(self.catalog, selected)
         if selected.get("correspondence_only"):
@@ -360,18 +418,47 @@ class Evidence:
         }
         checked = {}
         units = data["units"]
+        live_sources = {}
+
+        def is_live(unit):
+            source_id = unit.get("source_id")
+            if not source_id:
+                return True
+            if source_id not in live_sources:
+                live_sources[source_id] = attachment_text.active(
+                    self.catalog, source_id, current_only=True
+                )
+            return live_sources[source_id]
 
         def render(start, end, current_citation):
-            source = {k: v for k, v in units[start].items() if k != "_passage"}
-            source["citation"] = current_citation
+            live = [unit for unit in units[start:end] if is_live(unit)]
+            if not live:
+                return {"passages": []}
+            source = {k: v for k, v in live[0].items() if k != "_passage"}
+            if "source_id" not in source:
+                source["citation"] = current_citation
             source["passages"] = []
-            previous = None
-            for unit in units[start:end]:
-                if unit["_passage"] == previous:
+            segments, previous = [], None
+            for unit in live:
+                identity = (unit.get("source_id"), unit["_passage"])
+                if identity == previous:
                     source["passages"][-1] += unit["passages"][0]
+                    if unit.get("source_id"):
+                        segments[-1]["passages"][-1] += unit["passages"][0]
                 else:
                     source["passages"].append(unit["passages"][0])
-                previous = unit["_passage"]
+                    if unit.get("source_id"):
+                        segments.append(
+                            {
+                                "source_id": unit["source_id"],
+                                "citation": unit["citation"],
+                                "provenance": unit["provenance"],
+                                "passages": list(unit["passages"]),
+                            }
+                        )
+                previous = identity
+            if segments:
+                source["source_segments"] = segments
             return source
 
         def fits(source, current):
@@ -399,7 +486,7 @@ class Evidence:
                         is not None
                     )
                     if checked[key] and self.state is not None:
-                        checked[key] = self.state.phases([key]).get(key) == "ready"
+                        checked[key] = read_phases(self.state, [key]).get(key) == "ready"
                 if not checked[key]:
                     offset = end
                     continue
@@ -411,6 +498,9 @@ class Evidence:
                     groups[key], key=lambda r: (r["key"] != key, r["folder"], r["uid"])
                 )[0]
                 current_citation = citation(current)
+                if not any(is_live(unit) for unit in units[offset:end]):
+                    offset = end
+                    continue
                 # Keep a message together whenever it can fit alone on a fresh page.
                 # Avoid repeatedly materializing very large matches just to reject them.
                 whole = None
@@ -435,11 +525,13 @@ class Evidence:
                             "Evidence metadata and passage chunk exceed page budget; use read_mail by message_id or increase max_bytes"
                         )
                     break
-                result["sources"].append(render(offset, low, current_citation))
+                rendered = render(offset, low, current_citation)
+                if rendered["passages"]:
+                    result["sources"].append(rendered)
                 offset = low
                 if offset < end:
                     break
-        result["displayed_messages"] = len(result["sources"])
+        result["displayed_messages"] = len({source["message_id"] for source in result["sources"]})
         result["has_more"] = offset < len(snapshot.keys)
         if result["has_more"]:
             result["next_call"] = {
