@@ -90,6 +90,7 @@ async def test_python_sdk_client():
             assert init.protocolVersion
             tools = (await client.list_tools()).tools
             named = {tool.name: tool for tool in tools}
+            assert [t.name for t in tools][:3] == ["list_mail", "list_folders", "mail_stats"]
             assert named["search_mail"].annotations.readOnlyHint
             assert named["read_attachment_text"].annotations.readOnlyHint
             found = await client.call_tool("search_mail", {"query": "SDKSCAN739", "mode": "exact"})
@@ -175,7 +176,7 @@ async def test_raw_protocol_harness_negotiation_errors_cancellation(tmp_path):
         await send("notifications/initialized")
         await send("tools/list", ident=2)
         tools = (await receive())["result"]["tools"]
-        assert tools[0]["name"] == "search_mail"
+        assert tools[0]["name"] == "list_mail"
         await send(
             "tools/call", {"name": "search_mail", "arguments": {"query": "flight", "limit": 51}}, 20
         )

@@ -134,6 +134,17 @@ def predicate(catalog, filters):
                 f"instr(casefold(coalesce(json_extract(m.metadata,'$.{field}'),'')),casefold(?))>0"
             )
             args.append(filters[field])
+    if filters.get("recipient") is not None:
+        clauses.append(
+            "instr(casefold(coalesce(json_extract(m.metadata,'$.recipients'),'') || ' ' || "
+            "coalesce(json_extract(m.metadata,'$.cc'),'')),casefold(?))>0"
+        )
+        args.append(filters["recipient"])
+    if filters.get("has_attachment") is not None:
+        clauses.append(
+            "(coalesce(json_array_length(json_extract(m.metadata,'$.attachments')),0)>0)=?"
+        )
+        args.append(int(filters["has_attachment"]))
     if filters.get("folder") is not None:
         clauses.append(
             "EXISTS(SELECT 1 FROM documents d WHERE d.message_key=m.key AND d.active=1 AND d.folder=?)"
