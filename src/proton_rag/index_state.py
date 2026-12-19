@@ -13,6 +13,30 @@ def text_hash(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def committed_clause(db, alias="im"):
+    """SQL predicate preserving original-source reads during vector replacement."""
+    if not alias.isidentifier():
+        raise ValueError("Invalid SQL alias")
+    columns = {row[1] for row in db.execute("PRAGMA table_info(index_messages)")}
+    bound = db.execute("SELECT 1 FROM sqlite_master WHERE name='index_binding'").fetchone()
+    binding = (
+        db.execute("SELECT binding FROM index_binding WHERE id=1").fetchone() if bound else None
+    )
+    if "committed" in columns and binding and json.loads(binding[0]).get("policy_version"):
+        return f"({alias}.phase='ready' OR {alias}.committed=1)"
+    return f"{alias}.phase='ready'"
+
+
+def read_phases(state, keys):
+    """Expose original-source readiness separately from semantic publication."""
+    if not isinstance(state, IndexState) or state.policy_version is None:
+        return state.phases(keys)
+    return {
+        key: "ready" if entry["committed"] else entry["phase"]
+        for key, entry in state.entries(keys).items()
+    }
+
+
 @contextmanager
 def exclusive_state(path):
     """Use the same locks as ingestion and backup; never wait behind another writer."""
@@ -24,7 +48,7 @@ def exclusive_state(path):
 
 
 class IndexState:
-    def __init__(self, catalog, collection, profile, *, allow_existing=False):
+    def __init__(self, catalog, collection, profile, *, allow_existing=False, policy_version=None):
         self.catalog, self.collection, self.profile = catalog, collection, profile
         self.binding = {
             "backend": "qdrant",
@@ -32,6 +56,9 @@ class IndexState:
             "collection": collection,
             "profile": asdict(profile),
         }
+        self.policy_version = policy_version
+        if policy_version is not None:
+            self.binding["policy_version"] = policy_version
         with catalog.connect() as db:
             exists = db.execute("SELECT 1 FROM sqlite_master WHERE name='index_binding'").fetchone()
             nonempty = db.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
@@ -47,6 +74,21 @@ class IndexState:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS index_replay (key TEXT PRIMARY KEY, points TEXT)"
             )
+            columns = {row[1] for row in db.execute("PRAGMA table_info(index_messages)")}
+            for name in ("policy_version", "source_revision", "embedding_hash"):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE index_messages ADD COLUMN {name} TEXT")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS index_stale_points (key TEXT PRIMARY KEY, ids TEXT)"
+            )
+            stale_columns = {row[1] for row in db.execute("PRAGMA table_info(index_stale_points)")}
+            if "points" not in stale_columns:
+                db.execute("ALTER TABLE index_stale_points ADD COLUMN points TEXT")
+            if "committed" not in columns:
+                db.execute(
+                    "ALTER TABLE index_messages ADD COLUMN committed INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execute("UPDATE index_messages SET committed=1 WHERE phase='ready'")
             saved = db.execute("SELECT binding,published FROM index_binding WHERE id=1").fetchone()
             if saved:
                 if json.loads(saved["binding"]) != self.binding:
@@ -113,22 +155,67 @@ class IndexState:
         value = self.entry(key)
         return bool(value and value["phase"] == "ready")
 
-    def prepare(self, key, text, points, *, replay=None):
+    def prepare(self, key, text, points, *, replay=None, source_revision=None, embedding_hash=None):
         digest = text_hash(text)
         revision = text_hash(json.dumps(points, sort_keys=True))
         old = self.entry(key)
-        if old and (old["text_hash"] != digest or old["revision"] != revision):
+        if old and old["text_hash"] != digest:
+            raise ValueError("Message content differs from committed index")
+        if old and old["revision"] != revision and self.policy_version is None:
             raise ValueError("Index manifest changed; use a separate target collection")
         with self.catalog.connect() as db:
+            stale = db.execute(
+                "SELECT ids,points FROM index_stale_points WHERE key=?", (key,)
+            ).fetchone()
+            ids = set(json.loads(stale[0])) if stale else set()
+            stale_points = (
+                {
+                    text_hash(json.dumps(p, sort_keys=True)): p
+                    for p in json.loads(stale["points"] or "[]")
+                }
+                if stale
+                else {}
+            )
+            if old:
+                ids.update(p["id"] for p in old["points"])
+                stale_points.update(
+                    (text_hash(json.dumps(p, sort_keys=True)), p) for p in old["points"]
+                )
+            ids.difference_update(p["id"] for p in points)
             db.execute(
-                "INSERT OR IGNORE INTO index_messages VALUES (?,?,?,'pending',?)",
-                (key, digest, json.dumps(points, sort_keys=True), revision),
+                "INSERT OR REPLACE INTO index_stale_points (key,ids,points) VALUES (?,?,?)",
+                (key, json.dumps(sorted(ids)), json.dumps(list(stale_points.values()))),
+            )
+            db.execute(
+                "INSERT OR REPLACE INTO index_messages "
+                "(key,text_hash,points,phase,revision,policy_version,source_revision,embedding_hash,committed) "
+                "VALUES (?,?,?,'pending',?,?,?,?,?)",
+                (
+                    key,
+                    digest,
+                    json.dumps(points, sort_keys=True),
+                    revision,
+                    self.policy_version,
+                    source_revision,
+                    embedding_hash,
+                    int(bool(old and old["committed"])),
+                ),
             )
             if replay is not None:
                 db.execute(
-                    "INSERT OR IGNORE INTO index_replay VALUES (?,?)", (key, json.dumps(replay))
+                    "INSERT OR REPLACE INTO index_replay VALUES (?,?)", (key, json.dumps(replay))
                 )
         return revision
+
+    def stale_ids(self, key):
+        with self.catalog.connect() as db:
+            row = db.execute("SELECT ids FROM index_stale_points WHERE key=?", (key,)).fetchone()
+            return json.loads(row[0]) if row else []
+
+    def stale_points(self, key):
+        with self.catalog.connect() as db:
+            row = db.execute("SELECT points FROM index_stale_points WHERE key=?", (key,)).fetchone()
+            return json.loads(row[0] or "[]") if row else []
 
     def replay(self, key):
         with self.catalog.connect() as db:
@@ -137,13 +224,15 @@ class IndexState:
 
     def finish(self, key):
         with self.catalog.connect() as db:
-            db.execute("UPDATE index_messages SET phase='ready' WHERE key=?", (key,))
+            db.execute("UPDATE index_messages SET phase='ready',committed=1 WHERE key=?", (key,))
             db.execute("DELETE FROM index_replay WHERE key=?", (key,))
+            db.execute("DELETE FROM index_stale_points WHERE key=?", (key,))
 
     def forget(self, key):
         with self.catalog.connect() as db:
             db.execute("DELETE FROM index_messages WHERE key=?", (key,))
             db.execute("DELETE FROM index_replay WHERE key=?", (key,))
+            db.execute("DELETE FROM index_stale_points WHERE key=?", (key,))
 
     def status(self):
         with self.catalog.connect() as db:
@@ -153,11 +242,16 @@ class IndexState:
             pending = db.execute(
                 "SELECT COUNT(*) FROM index_messages WHERE phase!='ready'"
             ).fetchone()[0]
+            zero = db.execute(
+                "SELECT COUNT(*) FROM index_messages WHERE phase='ready' AND points='[]'"
+            ).fetchone()[0]
         return {
             "index_backend": "qdrant",
             "index_ready_messages": ready,
             "index_pending_messages": pending,
             "embedding_profile": self.profile.identity,
+            "representation_policy": self.policy_version,
+            "semantic_zero_vector_messages": zero,
         }
 
     def publish(self):
@@ -170,4 +264,9 @@ class IndexState:
         if not saved or not saved["published"]:
             raise ValueError("Catalog has no verified, published Qdrant binding")
         binding = saved["binding"]
-        return cls(catalog, binding["collection"], EmbeddingProfile(**binding["profile"]))
+        return cls(
+            catalog,
+            binding["collection"],
+            EmbeddingProfile(**binding["profile"]),
+            policy_version=binding.get("policy_version"),
+        )

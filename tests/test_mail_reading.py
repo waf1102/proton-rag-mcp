@@ -1,10 +1,14 @@
 """Full-message retrieval must not stop at the search excerpt boundary."""
 
 import json
+import hashlib
 import pytest
 from proton_rag.sync import Catalog
 from proton_rag.mcp_server import build
 from proton_rag.mailbox import Inventory
+
+from proton_rag.attachment_text import publish
+from proton_rag.ocr import OCRPage, OCRResult
 
 KEY = "proton-mail-" + "a" * 64
 
@@ -20,6 +24,68 @@ def seed(catalog):
         {"subject": "Itinerary", "date": "Mon, 2 Jan 2017 12:00:00 +0000"},
     )
     catalog.activate(KEY, ["custom-documents/itinerary.json"])
+
+
+def publish_scan(catalog, key, text="SCAN-ONLY-739 paid", *, pages=1, policy="synthetic-policy"):
+    """Synthetic artifact plumbing; real OCR belongs to engine/runtime tests."""
+    content = b"synthetic scan bytes"
+    content_hash = hashlib.sha256(content).hexdigest()
+    attachment_id = hashlib.sha256((key + "\0" + "fixture-scan").encode()).hexdigest()
+    with catalog.connect() as db:
+        digest = db.execute("SELECT digest FROM messages WHERE key=?", (key,)).fetchone()[0]
+        db.execute(
+            "INSERT OR IGNORE INTO attachment_blobs VALUES (?,?,?)",
+            (content_hash, content, len(content)),
+        )
+        db.execute(
+            "INSERT OR IGNORE INTO attachments VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                attachment_id,
+                key,
+                "fixture-scan",
+                content_hash,
+                "receipt.png",
+                "image/png",
+                1,
+                "retained",
+                None,
+            ),
+        )
+    result = OCRResult(
+        hashlib.sha256(content).hexdigest(),
+        policy,
+        "synthetic-engine",
+        ("eng",),
+        tuple(
+            OCRPage(number, "ocr", text, "processed", False, ()) for number in range(1, pages + 1)
+        ),
+        (),
+    )
+    return publish(catalog, attachment_id, result, expected_source_digest=digest)
+
+
+async def test_attachment_citation_reads_immutable_page_without_changing_body(tmp_path):
+    catalog = Catalog(tmp_path / "catalog.db")
+    seed(catalog)
+    catalog.store_text(KEY, "Original body", [], False)
+    ids = publish_scan(catalog, KEY, "SCAN-ONLY-739 paid")
+    server = build(catalog, object())
+    page = await call(
+        server, "read_attachment_text", {"source_id": "attachment:///" + ids[0], "length": 5}
+    )
+    assert page["text"] == "SCAN-"
+    assert page["next_offset"] == 5
+    assert page["parent_message_id"] == KEY
+    assert any("disabled" in warning for warning in page["warnings"])
+    assert any("current OCR settings" in warning for warning in page["warnings"])
+    assert page["method"] == "ocr"
+    assert page["warnings"]
+    publish_scan(catalog, KEY, "Updated transcription", policy="new-policy")
+    old = await call(server, "read_attachment_text", {"source_id": page["citation"]})
+    assert old["text"] == "SCAN-ONLY-739 paid"
+    assert any("Stale" in warning for warning in old["warnings"])
+    body = await call(server, "read_mail", {"message_id": KEY})
+    assert body["text"] == "Original body"
 
 
 async def call(server, name, args):

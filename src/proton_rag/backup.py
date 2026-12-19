@@ -84,6 +84,15 @@ def backup(settings, backup_dir, backend):
         with (state / "daemon.lock").open("a") as writer:
             fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
             backend.bootstrap(create=False)
+            # Recheck under exclusion: retained BLOBs may have grown since the preflight.
+            with backend.catalog.connect() as db:
+                catalog_bytes = (
+                    db.execute("PRAGMA page_count").fetchone()[0]
+                    * db.execute("PRAGMA page_size").fetchone()[0]
+                )
+            count = backend.request("POST", "/points/count", {"exact": True})["count"]
+            estimate = catalog_bytes * 2 + count * (settings.embedding_dimension * 4 + 2048) * 2
+            require_space(settings, existing, extra=estimate)
             result = destination / (
                 datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex
             )
@@ -125,9 +134,100 @@ def validate_backup(path, *, require_complete=True):
         binding, published = db.execute(
             "SELECT binding,published FROM index_binding WHERE id=1"
         ).fetchone()
+        validate_extraction(db)
     if not published or json.loads(binding) != manifest["binding"]:
         raise ValueError("Backup binding mismatch")
     return manifest
+
+
+def validate_extraction(db):
+    """Check retained source bytes and links without exposing source identifiers."""
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "message_header_references" in tables:
+        if db.execute(
+            "WITH expected(message_key,rfc_message_id) AS ("
+            "SELECT h.message_key,j.value FROM message_headers h, "
+            "json_each(h.references_json) j WHERE j.type='text' UNION "
+            "SELECT h.message_key,j.value FROM message_headers h, "
+            "json_each(h.in_reply_to_json) j WHERE j.type='text'), "
+            "missing AS (SELECT * FROM expected EXCEPT "
+            "SELECT message_key,rfc_message_id FROM message_header_references), "
+            "extra AS (SELECT message_key,rfc_message_id FROM message_header_references "
+            "EXCEPT SELECT * FROM expected) "
+            "SELECT 1 FROM missing UNION ALL SELECT 1 FROM extra LIMIT 1"
+        ).fetchone():
+            raise ValueError("Header reference lookup integrity mismatch")
+    if "attachment_blobs" not in tables:
+        return  # Older paired backups have no retained extraction sources.
+    for digest, content, size in db.execute(
+        "SELECT content_hash,content,byte_count FROM attachment_blobs"
+    ):
+        if len(content) != size or hashlib.sha256(content).hexdigest() != digest:
+            raise ValueError("Retained attachment integrity mismatch")
+    if db.execute(
+        "SELECT 1 FROM attachments a LEFT JOIN attachment_blobs b "
+        "ON a.content_hash=b.content_hash LEFT JOIN messages m ON a.message_key=m.key "
+        "WHERE m.key IS NULL OR (a.bytes_available=1 AND b.content_hash IS NULL) LIMIT 1"
+    ).fetchone():
+        raise ValueError("Retained attachment source link mismatch")
+    for table in ("extraction_sources", "message_headers", "message_segments"):
+        if db.execute(
+            f"SELECT 1 FROM {table} s LEFT JOIN messages m ON s.message_key=m.key "
+            "WHERE m.key IS NULL LIMIT 1"
+        ).fetchone():
+            raise ValueError("Extraction source link mismatch")
+    if (
+        "search_dirty" in tables
+        and db.execute(
+            "SELECT 1 FROM search_dirty s LEFT JOIN messages m ON m.key=s.message_key "
+            "WHERE m.key IS NULL LIMIT 1"
+        ).fetchone()
+    ):
+        raise ValueError("Search update intent source link mismatch")
+    if (
+        "extraction_backfill_checkpoints" in tables
+        and db.execute(
+            "SELECT 1 FROM extraction_backfill_checkpoints s "
+            "LEFT JOIN messages m ON s.message_key=m.key WHERE m.key IS NULL LIMIT 1"
+        ).fetchone()
+    ):
+        raise ValueError("Extraction checkpoint source link mismatch")
+    if "ocr_artifacts" in tables:
+        from .attachment_text import _hash
+
+        for row in db.execute("SELECT * FROM ocr_artifacts"):
+            values = tuple(row)[1:]
+            if _hash(values) != row[0] or hashlib.sha256(row[7].encode()).hexdigest() != row[12]:
+                raise ValueError("OCR artifact integrity mismatch")
+        if db.execute(
+            "SELECT 1 FROM attachment_text_sources s LEFT JOIN attachments a ON a.id=s.attachment_id "
+            "LEFT JOIN messages m ON m.key=s.message_key LEFT JOIN ocr_artifacts p ON p.id=s.artifact_id "
+            "WHERE a.id IS NULL OR m.key IS NULL OR p.id IS NULL "
+            "OR a.message_key!=s.message_key OR a.content_hash!=p.content_hash LIMIT 1"
+        ).fetchone():
+            raise ValueError("OCR artifact source link mismatch")
+        for source_id, attachment_id, digest, artifact_id in db.execute(
+            "SELECT source_id,attachment_id,source_digest,artifact_id FROM attachment_text_sources"
+        ):
+            if source_id != _hash((attachment_id, digest, artifact_id)):
+                raise ValueError("OCR citation integrity mismatch")
+        if db.execute(
+            "SELECT 1 FROM attachment_text_fts f LEFT JOIN attachment_text_sources s ON s.source_id=f.source_id "
+            "LEFT JOIN ocr_artifacts p ON p.id=s.artifact_id "
+            "WHERE s.source_id IS NULL OR s.current!=1 OR f.text!=p.text LIMIT 1"
+        ).fetchone():
+            raise ValueError("OCR full-text integrity mismatch")
+        if db.execute(
+            "SELECT 1 FROM attachment_text_sources s JOIN ocr_artifacts p ON p.id=s.artifact_id "
+            "WHERE s.current=1 AND p.text!='' AND p.status IN ('processed','no_text','truncated') "
+            "AND (SELECT COUNT(*) FROM attachment_text_fts f WHERE f.source_id=s.source_id)!=1 LIMIT 1"
+        ).fetchone():
+            raise ValueError("OCR full-text row coverage mismatch")
+        if db.execute(
+            "SELECT 1 FROM ocr_backfill_checkpoints c LEFT JOIN attachments a ON a.id=c.attachment_id "
+            "WHERE a.id IS NULL LIMIT 1"
+        ).fetchone():
+            raise ValueError("OCR checkpoint source link mismatch")
 
 
 def restore_check(settings, backup_dir, target_state, collection):
@@ -151,7 +251,7 @@ def restore_check(settings, backup_dir, target_state, collection):
             "UPDATE index_binding SET binding=?,published=0 WHERE id=1", (json.dumps(binding),)
         )
         db.execute("UPDATE catalog_settings SET value=? WHERE name='workspace'", (collection,))
-    state = IndexState(catalog, collection, profile)
+    state = IndexState(catalog, collection, profile, policy_version=binding.get("policy_version"))
     backend = QdrantIndex(
         settings,
         catalog,
@@ -194,6 +294,8 @@ def verify_restore(source, catalog, backend):
     """A consistent recovery pair can contain unfinished work; keep it unfinished."""
     if fingerprint(source) != fingerprint(catalog.path):
         raise ValueError("Restored catalog differs from backup")
+    with catalog.connect() as db:
+        validate_extraction(db)
     present, ready, pending = 0, 0, 0
     with catalog.connect() as db:
         keys = [r[0] for r in db.execute("SELECT key FROM index_messages")]
@@ -208,7 +310,7 @@ def verify_restore(source, catalog, backend):
         if not message or not cached or text_hash(cached["text"]) != entry["text_hash"]:
             raise ValueError("Restored manifest differs from cached content")
         partial = entry["phase"] != "ready" or message["phase"] == "deleting"
-        present += backend.verify_message(key, allow_partial=partial)
+        present += backend.verify_message(key, allow_partial=partial, check_source=False)
         ready += not partial
         pending += partial
     if backend.request("POST", "/points/count", {"exact": True})["count"] != present:

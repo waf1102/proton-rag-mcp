@@ -78,3 +78,43 @@ def test_text_limit_is_explicit_in_extraction_result():
     parsed = parse(b"Subject: long\n\n0123456789", Settings(max_text_chars=5))
     assert parsed["text_truncated"] is True
     assert parsed["text"].endswith("01234")
+
+
+def test_source_header_parsing_leaves_original_parse_output_identical():
+    from proton_rag.extract import parse, parse_source
+
+    raw = (
+        b"Subject: stable\nMessage-ID: <child@example.test>\n"
+        b"References: <parent@EXAMPLE.TEST>\nIn-Reply-To: <parent@EXAMPLE.TEST>\n"
+        b"\nUnchanged original body\n> quoted original\n"
+    )
+    without_reply_headers = raw.replace(
+        b"References: <parent@EXAMPLE.TEST>\nIn-Reply-To: <parent@EXAMPLE.TEST>\n", b""
+    )
+    assert parse(raw) == parse(without_reply_headers)
+    source = parse_source(raw)
+    assert source["headers"]["references"] == ["<parent@example.test>"]
+    assert source["headers"]["in_reply_to"] == ["<parent@example.test>"]
+    assert extract(raw, source_only=True) == source
+
+
+def test_source_retains_malformed_pdf_without_document_parser():
+    from proton_rag.extract import parse_source
+
+    msg = EmailMessage()
+    msg.set_content("Keep original body")
+    msg.add_attachment(b"not a pdf", maintype="application", subtype="pdf", filename="scan.pdf")
+    result = parse_source(msg.as_bytes())
+    assert result["attachments"][0]["content"] == b"not a pdf"
+    assert result["attachments"][0]["retention_status"] == "retained"
+
+
+def test_source_bounds_are_explicit():
+    from proton_rag.config import Settings
+    from proton_rag.extract import parse_source
+
+    assert parse_source(b"x" * 11, Settings(max_message_bytes=10))["source_error"] == "message_size"
+    msg = EmailMessage()
+    msg.set_content("Body")
+    msg.add_attachment(b"image", maintype="image", subtype="png", filename="scan.png")
+    assert parse_source(msg.as_bytes(), Settings(max_parts=1))["source_error"] == "part_count"

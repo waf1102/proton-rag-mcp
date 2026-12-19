@@ -371,3 +371,32 @@ def test_pending_migration_preserves_dispatched_identity(tmp_path, retired_paths
     catalog = Catalog(path)
     content = catalog.content(digest)
     assert content["key"] == keys[1] and content["phase"] == "uploading"
+
+
+def test_attachment_survives_move_until_final_source_reference(tmp_path):
+    from email.message import EmailMessage
+    from proton_rag.sync import collect_orphans
+
+    message = EmailMessage()
+    message.set_content("Retain invoice source during a move.")
+    message.add_attachment(b"scan-bytes", maintype="image", subtype="png", filename="invoice.png")
+    raw = message.as_bytes()
+    catalog = Catalog(tmp_path / "catalog.db")
+    backend = Backend()
+    synchronize(catalog, backend, Snapshot("1", {"7": raw}))
+    original = catalog.get_text(next(iter(backend.docs)))["text"]
+    box = Mock()
+    box.inventory.return_value = Inventory("INBOX", "1", ())
+    synchronize_folder(catalog, backend, box, "INBOX")
+    box.inventory.return_value = Inventory("Archive", "2", ("4",))
+    box.fetch.return_value = raw
+    synchronize_folder(catalog, backend, box, "Archive")
+    collect_orphans(catalog, backend)
+    with catalog.connect() as db:
+        assert db.execute("SELECT content FROM attachment_blobs").fetchone()[0] == b"scan-bytes"
+        assert db.execute("SELECT COUNT(*) FROM attachments").fetchone()[0] == 1
+    assert backend.calls == 1 and catalog.get_text(next(iter(backend.docs)))["text"] == original
+    synchronize(catalog, backend, Snapshot("2", {}, folder="Archive"))
+    with catalog.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM attachment_blobs").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM attachments").fetchone()[0] == 0

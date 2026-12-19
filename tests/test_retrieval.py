@@ -7,7 +7,7 @@ from proton_rag.config import Settings
 from proton_rag.mcp_server import build, search
 from proton_rag.mailbox import Inventory
 from proton_rag.retrieval import BUDGET, wire_size
-from test_mail_reading import call
+from test_mail_reading import call, publish_scan
 
 
 def seed(
@@ -29,6 +29,88 @@ def seed(
         catalog.activate(key, [])
         keys.append(key)
     return keys
+
+
+async def test_exact_finds_ocr_only_phrase_and_counts_messages_not_pages(tmp_path):
+    catalog = Catalog(tmp_path / "catalog.db")
+    keys = seed(catalog, 3, text="Body-only needle")
+    for key in keys:
+        publish_scan(catalog, key, "SCAN-ONLY-739 paid", pages=3)
+    with catalog.connect() as db:
+        db.execute("UPDATE message_dates SET sent_at=0 WHERE key=?", (keys[2],))
+    server = build(catalog, object())
+    result = await call(
+        server,
+        "search_mail",
+        {
+            "query": '"SCAN-ONLY-739"',
+            "mode": "exact",
+            "sender": "AIR@EXAMPLE.TEST",
+            "folder": "INBOX",
+            "sent_after": "2018-01-01",
+            "sent_before": "2019-01-01",
+            "limit": 1,
+        },
+    )
+    assert result["match_count"] == 2
+    hit = result["sources"][0]
+    assert hit["citation"].startswith("attachment:///")
+    assert hit["provenance"]["method"] == "ocr"
+    page = await call(server, "read_attachment_text", {"source_id": hit["citation"]})
+    assert "SCAN-ONLY-739" in page["text"]
+    catalog.retire(keys[1])
+    last = await call(server, "search_mail", result["next_call"]["arguments"])
+    assert last["sources"] == []
+    assert last["has_more"] is False
+    body = await call(server, "search_mail", {"query": '"Body-only needle"', "mode": "exact"})
+    assert body["sources"][0]["citation"].startswith("imap:///")
+
+
+async def test_exact_continuation_rechecks_source_revision_and_committed_phase(tmp_path):
+    catalog = Catalog(tmp_path / "catalog.db")
+    keys = seed(catalog, 3, text="ordinary body")
+    for key in keys:
+        publish_scan(catalog, key)
+    with catalog.connect() as db:
+        db.execute("CREATE TABLE index_messages (key TEXT PRIMARY KEY,phase TEXT)")
+        db.executemany("INSERT INTO index_messages VALUES (?, 'ready')", [(key,) for key in keys])
+    server = build(catalog, object())
+    first = await call(
+        server, "search_mail", {"query": '"SCAN-ONLY-739"', "mode": "exact", "limit": 1}
+    )
+    publish_scan(catalog, keys[1], "Different page", policy="new-policy")
+    with catalog.connect() as db:
+        db.execute("UPDATE index_messages SET phase='prepared' WHERE key=?", (keys[2],))
+    last = await call(server, "search_mail", first["next_call"]["arguments"])
+    assert not last["sources"]
+    assert not last["has_more"]
+
+
+async def test_answer_context_resolves_attachment_citation_not_body_offsets(tmp_path, monkeypatch):
+    from proton_rag import mcp_server
+
+    catalog = Catalog(tmp_path / "catalog.db")
+    key = seed(catalog, text="Body without scanned fact")[0]
+    source_id = publish_scan(catalog, key)[0]
+
+    class AttachmentBackend:
+        async def search(self, query, limit):
+            raise AssertionError("Explicit attachment evidence must not use semantic discovery")
+
+    async def capture_answer(query, hits, api_key, settings):
+        assert hits[0]["citation"] == "attachment:///" + source_id
+        assert "SCAN-ONLY-739" in hits[0]["text"]
+        assert "unverified transcription" in hits[0]["text"]
+        assert "Body without scanned fact" not in hits[0]["text"]
+        return {"sources": hits}
+
+    monkeypatch.setattr(mcp_server, "answer", capture_answer)
+    result = await call(
+        build(catalog, AttachmentBackend(), api_key="synthetic"),
+        "answer_mail",
+        {"query": "scan", "attachment_source_id": "attachment:///" + source_id},
+    )
+    assert result["sources"][0]["provenance"]["method"] == "ocr"
 
 
 class Ranked:

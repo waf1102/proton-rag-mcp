@@ -5,8 +5,69 @@ import pytest
 from proton_rag.catalog import Catalog
 from proton_rag.mcp_server import build
 from proton_rag.retrieval import wire_size
-from test_mail_reading import call
+from test_mail_reading import call, publish_scan
 from test_retrieval import seed
+
+
+async def test_grep_ocr_pages_group_canonical_messages_and_read_source(tmp_path):
+    catalog = Catalog(tmp_path / "catalog.db")
+    keys = seed(catalog, 3, text="Ordinary body")
+    for key in keys:
+        publish_scan(catalog, key, pages=3)
+    with catalog.connect() as db:
+        db.execute("UPDATE message_dates SET sent_at=0 WHERE key=?", (keys[2],))
+    server = build(catalog, object())
+    page = await call(
+        server,
+        "grep_mail",
+        {
+            "pattern": "SCAN-ONLY-739",
+            "sender": "air@example.test",
+            "folder": "INBOX",
+            "sent_after": "2018-01-01",
+            "sent_before": "2019-01-01",
+        },
+    )
+    assert page["searched_messages"] == page["matched_messages"] == 2
+    assert page["displayed_messages"] == len(page["sources"]) == 2
+    assert len(page["sources"][0]["source_segments"]) == 3
+    for source in page["sources"]:
+        assert source["citation"].startswith("attachment:///")
+        read = await call(server, "read_attachment_text", {"source_id": source["citation"]})
+        assert "SCAN-ONLY-739" in read["text"]
+
+
+async def test_grep_ocr_continuation_rechecks_deletion_revision_filters_and_commit(tmp_path):
+    catalog = Catalog(tmp_path / "catalog.db")
+    keys = seed(catalog, 12, text="Ordinary body")
+    for key in keys:
+        publish_scan(catalog, key, "SCAN-ONLY-739 " + "unicode 🦊 " * 100)
+    with catalog.connect() as db:
+        db.execute("CREATE TABLE index_messages (key TEXT PRIMARY KEY, phase TEXT)")
+        db.executemany("INSERT INTO index_messages VALUES (?, 'ready')", [(key,) for key in keys])
+    server = build(catalog, object())
+    first = await call(
+        server,
+        "grep_mail",
+        {"pattern": "SCAN-ONLY-739", "sender": "air@example.test", "max_bytes": 4000},
+    )
+    assert first["matched_messages"] == 12
+    assert first["has_more"]
+    catalog.retire(keys[-1])
+    publish_scan(catalog, keys[-2], "Replacement without the identifier", policy="new-policy")
+    with catalog.connect() as db:
+        db.execute("UPDATE index_messages SET phase='prepared' WHERE key=?", (keys[-3],))
+        db.execute(
+            "UPDATE messages SET metadata=? WHERE key=?",
+            (json.dumps({"sender": "other@example.test"}), keys[-4]),
+        )
+    seen = [source["message_id"] for source in first["sources"]]
+    page = first
+    while page["has_more"]:
+        page = await call(server, "grep_mail", page["next_call"]["arguments"])
+        assert wire_size(page) <= 4000
+        seen.extend(source["message_id"] for source in page["sources"])
+    assert not set(keys[-4:]) & set(seen)
 
 
 async def test_grep_finds_deep_facts_and_filters_retired_and_out_of_year(tmp_path):

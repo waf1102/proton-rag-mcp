@@ -259,3 +259,26 @@ def test_existing_index_backfills_full_text_without_reembedding(tmp_path):
     synchronize_folder(catalog, backend, box, "INBOX")
     assert catalog.get_text(key)["text"].endswith("Confirmation: ABC123")
     assert backend.calls == 1
+
+
+def test_failed_inventory_does_not_purge_attachment(tmp_path):
+    from email.message import EmailMessage
+    from unittest.mock import Mock
+    from proton_rag.sync import synchronize_folder
+
+    message = EmailMessage()
+    message.set_content("Keep the original invoice.")
+    message.add_attachment(b"synthetic-image", maintype="image", subtype="png", filename="scan.png")
+    raw = message.as_bytes()
+    catalog = Catalog(tmp_path / "catalog.db")
+    backend = Backend()
+    synchronize(catalog, backend, Snapshot("1", {"7": raw}))
+    box = Mock()
+    box.inventory.side_effect = SnapshotError("Folder unavailable")
+    with pytest.raises(SnapshotError):
+        synchronize_folder(catalog, backend, box, "INBOX")
+    with catalog.connect() as db:
+        assert (
+            db.execute("SELECT content FROM attachment_blobs").fetchone()[0] == b"synthetic-image"
+        )
+    assert "Keep the original invoice." in catalog.get_text(next(iter(backend.docs)))["text"]

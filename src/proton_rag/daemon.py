@@ -8,7 +8,7 @@ import os
 import signal
 import threading
 from pathlib import Path
-from .runtime import load_index
+from .runtime import load_index, refresh_search
 from .config import Settings
 from .mailbox import Mailbox, Snapshot
 from .sync import Catalog, synchronize, synchronize_folder, cleanup_duplicates, collect_orphans
@@ -39,7 +39,11 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     settings = Settings.from_env()
     settings.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (settings.state_dir / "daemon.lock").open("a") as lock:
+    with (
+        (settings.state_dir / "maintenance.lock").open("a") as maintenance,
+        (settings.state_dir / "daemon.lock").open("a") as lock,
+    ):
+        fcntl.flock(maintenance, fcntl.LOCK_SH | fcntl.LOCK_NB)
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         stop = threading.Event()
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -53,6 +57,7 @@ def main():
             try:
                 check_storage(settings, catalog)
                 backend.refresh()
+                refresh_search(catalog, backend, limit=settings.batch_size)
                 collect_orphans(
                     catalog,
                     backend,

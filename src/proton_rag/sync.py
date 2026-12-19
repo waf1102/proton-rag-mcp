@@ -6,9 +6,16 @@ from .extract import extract
 from .mailbox import SnapshotError
 from .config import Settings
 from .index import PendingIndexError
-
-
+from .message_content import capture, record_unavailable
 from .catalog import Catalog as Catalog
+
+
+def _capture_source(catalog, key, raw, settings):
+    """Source coverage failures never invalidate the original retrievable body."""
+    try:
+        capture(catalog, key, raw, settings=settings)
+    except ValueError:
+        record_unavailable(catalog, key, reason="capture_failed")
 
 
 def _ingest(catalog, backend, folder, validity, uid, raw, existing, synthetic, settings):
@@ -29,6 +36,7 @@ def _ingest(catalog, backend, folder, validity, uid, raw, existing, synthetic, s
         )
         if content["phase"] == "active":
             catalog.activate(key, json.loads(content["paths"]))
+            _capture_source(catalog, key, raw, settings)
             return key, 0
         text = cached["text"]
         skipped = json.loads(cached["skipped"])
@@ -45,8 +53,11 @@ def _ingest(catalog, backend, folder, validity, uid, raw, existing, synthetic, s
         text, skipped = parsed["text"], parsed["skipped"]
         content = catalog.content(digest, synthetic)
     canonical = content["key"]
+    # Retained source spans must be present before selective vector construction.
+    _capture_source(catalog, canonical, raw, settings)
     if content["phase"] == "active":
         catalog.activate(key, json.loads(content["paths"]))
+        _capture_source(catalog, key, raw, settings)
         return key, len(skipped)
     ingest = (
         backend.recover
@@ -198,6 +209,7 @@ def synchronize_folder(
                                 parsed["skipped"],
                                 parsed.get("text_truncated", False),
                             )
+                            _capture_source(catalog, key, raw, settings)
                 keep.add(active[uid])
                 continue
             raw = mailbox.fetch(uid)

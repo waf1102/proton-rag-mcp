@@ -18,8 +18,36 @@ const transport = new StdioClientTransport({
 try {
   await client.connect(transport);
   const {tools} = await client.listTools();
-  assert.deepEqual(tools.map(t => t.name), ['search_mail', 'index_status', 'read_mail', 'read_mail_batch', 'related_mail', 'grep_mail']);
-  assert.equal(tools[0].annotations.readOnlyHint, true);
+  const namedTools = new Map(tools.map(tool => [tool.name, tool]));
+  assert.equal(namedTools.get('search_mail').annotations.readOnlyHint, true);
+  assert.equal(namedTools.get('read_attachment_text').annotations.readOnlyHint, true);
+  if (!live) {
+    const found = await client.callTool({name: 'search_mail', arguments: {query: 'SDKSCAN739', mode: 'exact'}});
+    assert.equal(found.isError, false);
+    checkStructured(found);
+    const source = JSON.parse(found.content[0].text).sources[0];
+    assert.match(source.citation, /^attachment:\/\/\//);
+    const page = await client.callTool({name: 'read_attachment_text', arguments: {source_id: source.citation}});
+    assert.equal(page.isError, false);
+    checkStructured(page);
+    assert.match(JSON.parse(page.content[0].text).text, /SDKSCAN739 confirmed/);
+  }
+  if (!live || process.env.RAG_INTEROP_OCR_SEMANTIC_QUERY) {
+    const found = await client.callTool({name: 'search_mail', arguments: {
+      query: process.env.RAG_INTEROP_OCR_SEMANTIC_QUERY || 'SDKSCAN739', max_bytes: 16000,
+    }});
+    assert.equal(found.isError, false);
+    checkStructured(found);
+    const source = JSON.parse(found.content[0].text).sources.find(s => s.provenance?.method === 'ocr');
+    assert.match(source.citation, /^attachment:\/\/\//);
+    for (const span of source.source_spans) {
+      const page = await client.callTool({name: 'read_attachment_text', arguments: {
+        source_id: source.citation, offset: span.start, length: span.end - span.start,
+      }});
+      assert.equal(page.isError, false);
+      assert.equal(JSON.parse(page.content[0].text).text, source.text.slice(span.document_start, span.document_end));
+    }
+  }
   const result = await client.callTool({name: 'search_mail', arguments: {query: process.env.RAG_INTEROP_QUERY || 'When does cobalt arrive?'}});
   assert.equal(result.isError, false);
   checkStructured(result);

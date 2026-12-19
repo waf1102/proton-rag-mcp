@@ -14,6 +14,7 @@ from collections import defaultdict
 from dataclasses import replace
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import sqlite3
@@ -75,6 +76,101 @@ def load_cases(path):
     return cases
 
 
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def snapshot_identity(path, before):
+    after = file_sha256(path)
+    if after != before:
+        raise ValueError("Catalog snapshot changed during benchmark")
+    return {
+        "catalog_sha256_before": before,
+        "catalog_sha256_after": after,
+        "catalog_unchanged": True,
+    }
+
+
+def settings_identity(settings):
+    # Allowlist retrieval knobs; never hash credentials, endpoints, mailbox names or paths.
+    fields = (
+        "embedding_dimension",
+        "embedding_context",
+        "chunk_chars",
+        "chunk_overlap",
+        "embedding_timeout",
+        "search_default",
+        "search_max",
+        "search_ranking",
+    )
+    public = {name: getattr(settings, name) for name in fields}
+    public["embedding_model_sha256"] = hashlib.sha256(settings.embedding_model.encode()).hexdigest()
+    return {
+        "settings_scope": "retrieval_knobs_only_excludes_private_configuration",
+        "settings_sha256": hashlib.sha256(json.dumps(public, sort_keys=True).encode()).hexdigest(),
+        "settings": public,
+    }
+
+
+def latency_summary(values):
+    ordered = sorted(values)
+    count = len(ordered)
+    return {
+        "samples": count,
+        "p50_seconds": ordered[math.ceil(count * 0.5) - 1] if count else None,
+        "p95_seconds": ordered[math.ceil(count * 0.95) - 1] if count >= 20 else None,
+        "p95_adequate": count >= 20,
+        "p95_min_samples": 20,
+    }
+
+
+def cache_summary(rows):
+    groups = defaultdict(list)
+    for row in rows:
+        groups[row.get("cache_state", "unlabeled")].append(row["seconds"])
+    return [
+        {"cache_state": state, **latency_summary(values)}
+        for state, values in sorted(groups.items())
+    ]
+
+
+def regression_summary(records):
+    cases = defaultdict(lambda: defaultdict(list))
+    for row in records:
+        cases[(row["split"], row["category"], row["case_index"])][row["ranking"]].append(row)
+    groups = defaultdict(list)
+    for (split, category, _), rankings in cases.items():
+        if "legacy" in rankings and "ensemble" in rankings:
+            groups[(split, category)].append(
+                {
+                    metric: statistics.mean(r[metric] for r in rankings["ensemble"])
+                    - statistics.mean(r[metric] for r in rankings["legacy"])
+                    for metric in ("hit", "recall", "mrr")
+                }
+            )
+    return [
+        {
+            "split": split,
+            "category": category,
+            "cases": len(deltas),
+            "comparison": "ensemble_minus_legacy_per_case_mean",
+            **{
+                f"{metric}_{direction}": sum(
+                    delta[metric] < 0 if direction == "regressions" else delta[metric] > 0
+                    for delta in deltas
+                )
+                for metric in ("hit", "recall", "mrr")
+                for direction in ("regressions", "improvements")
+            },
+        }
+        for (split, category), deltas in sorted(groups.items())
+    ]
+
+
 def summarize(records):
     groups = defaultdict(list)
     for record in records:
@@ -91,15 +187,22 @@ def summarize(records):
             "median_seconds": statistics.median(r["seconds"] for r in rows),
             "max_seconds": max(r["seconds"] for r in rows),
             "median_hit_bytes": statistics.median(r["hit_bytes"] for r in rows),
+            **latency_summary([r["seconds"] for r in rows]),
+            "cache_metrics": cache_summary(rows),
         }
         for (ranking, split, category), rows in sorted(groups.items())
     ]
 
 
 async def run(args):
+    catalog_before = file_sha256(args.catalog)
+    labels_before = file_sha256(args.cases)
     cases = load_cases(args.cases)
     catalog = ReadOnlyCatalog(args.catalog)
-    backend = load_index(Settings.from_env(), catalog)
+    settings = Settings.from_env()
+    identity = settings_identity(settings)
+    backend = load_index(settings, catalog)
+    profile_identity = backend.state.profile.identity
     expected = {k for case in cases for k in case["expected_ids"]}
     if (
         catalog.active_keys(list(expected)) != expected
@@ -109,7 +212,7 @@ async def run(args):
         raise ValueError("Known evidence must be active and committed in this snapshot/index")
     records = []
     try:
-        for case in cases:
+        for case_index, case in enumerate(cases):
             selected = filters(**case.get("filters", {}))
             kwargs = {}
             if case.get("correspondence_only"):
@@ -132,6 +235,13 @@ async def run(args):
                     records.append(
                         {
                             "ranking": strategy,
+                            "case_index": case_index,
+                            "attempt": attempt + 1,
+                            "cache_state": (
+                                "first_observed_in_process"
+                                if not records
+                                else "subsequent_warm_attempt"
+                            ),
                             "split": case.get("split", "all"),
                             "category": case.get("category", "all"),
                             "hit": int(bool(ranks)),
@@ -143,16 +253,28 @@ async def run(args):
                     )
     finally:
         backend.client.close()
+    snapshot = snapshot_identity(args.catalog, catalog_before)
+    if file_sha256(args.cases) != labels_before:
+        raise ValueError("Labels changed during benchmark")
     print(
         json.dumps(
             {
                 "local_retrieval_only": True,
+                "true_cold_service_restart": False,
+                "cache_scope": "first_measured_search_in_process_then_subsequent_attempts; service caches not reset",
+                "snapshot": snapshot,
+                **identity,
+                "index_profile_sha256": profile_identity,
                 "cases": len(cases),
                 "limit": args.limit,
                 "repeats": args.repeats,
-                "labels_sha256": hashlib.sha256(Path(args.cases).read_bytes()).hexdigest(),
+                "labels_sha256": labels_before,
                 "metrics": summarize(records),
-                "overall": summarize([{**r, "split": "all", "category": "all"} for r in records]),
+                "overall": summarize([{**r, "category": "all"} for r in records]),
+                "regressions": regression_summary(records),
+                "overall_regressions": regression_summary(
+                    [{**r, "category": "all"} for r in records]
+                ),
             }
         )
     )
@@ -165,8 +287,8 @@ def main():
     parser.add_argument("--limit", type=int, default=10)
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
-    if not 1 <= args.limit <= 50 or not 1 <= args.repeats <= 10:
-        parser.error("limit must be 1–50 and repeats 1–10")
+    if not 1 <= args.limit <= 50 or not 1 <= args.repeats <= 100:
+        parser.error("limit must be 1–50 and repeats 1–100")
     asyncio.run(run(args))
 
 

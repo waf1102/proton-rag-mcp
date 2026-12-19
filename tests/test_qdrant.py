@@ -44,10 +44,14 @@ class Service:
             ]
             return httpx.Response(200, json={"result": {"groups": groups}})
         if path.endswith("/points/delete"):
-            key = body["filter"]["must"][0]["match"]["value"]
-            self.points = {
-                k: p for k, p in self.points.items() if p["payload"]["message_id"] != key
-            }
+            if "points" in body:
+                for identity in body["points"]:
+                    self.points.pop(identity, None)
+            else:
+                key = body["filter"]["must"][0]["match"]["value"]
+                self.points = {
+                    k: p for k, p in self.points.items() if p["payload"]["message_id"] != key
+                }
             return httpx.Response(200, json={"result": {"status": "completed"}})
         if path.endswith("/points/count"):
             key = body.get("filter", {}).get("must", [{"match": {"value": None}}])[0]["match"][
@@ -82,12 +86,12 @@ class Service:
         return httpx.Response(200, json={"result": {"config": {"params": self.collection}}})
 
 
-def setup_index(tmp_path, *, service=None, embedder=None):
+def setup_index(tmp_path, *, service=None, embedder=None, policy_version=None):
     catalog = Catalog(tmp_path / "catalog.db")
     service = service or Service()
     model = embedder or Embedder()
     settings = Settings(state_dir=tmp_path)
-    state = IndexState(catalog, "proton-mail", model.profile)
+    state = IndexState(catalog, "proton-mail", model.profile, policy_version=policy_version)
     backend = QdrantIndex(
         settings, catalog, state, model, client=httpx.Client(transport=httpx.MockTransport(service))
     )
@@ -346,3 +350,183 @@ async def test_legacy_ranking_remains_available_and_does_not_request_consensus(t
     backend.ensure(key, "Supported original invoice")
     catalog.activate(key, [key])
     assert (await backend.search("invoice", 10))[0]["text"] == "Supported original invoice"
+
+
+def selective_message(tmp_path, text, *, embedder=None):
+    from proton_rag.search_documents import POLICY_VERSION
+    from proton_rag.extraction_state import migrate
+
+    catalog, state, backend, service = setup_index(
+        tmp_path, embedder=embedder, policy_version=POLICY_VERSION
+    )
+    migrate(catalog)
+    key = "proton-mail-" + "a" * 64
+    catalog.intent(key, "INBOX", "1", "7", "synthetic-digest", False, {})
+    catalog.store_text(key, text, [], False)
+    return catalog, state, backend, service, key
+
+
+def set_segments(catalog, key, segments):
+    with catalog.connect() as db:
+        db.execute(
+            "INSERT OR REPLACE INTO extraction_sources VALUES (?,?,1,1,1,'complete',NULL,NULL)",
+            (key, "synthetic-digest"),
+        )
+        db.execute("DELETE FROM message_segments WHERE message_key=?", (key,))
+        db.executemany(
+            "INSERT INTO message_segments VALUES (?,?,?,?,1)",
+            [(key, start, end, kind) for start, end, kind in segments],
+        )
+
+
+async def test_selective_quote_only_stays_readable_without_vectors(tmp_path):
+    text = "> synthetic quoted invoice"
+    catalog, state, backend, service, key = selective_message(tmp_path, text)
+    set_segments(catalog, key, [(0, len(text), "quoted")])
+    backend.ensure(key, text)
+    catalog.activate(key, [key])
+    assert state.ready(key)
+    assert state.entry(key)["points"] == []
+    assert catalog.texts([key])[key] == text
+    assert await backend.search("invoice", 10) == []
+    assert not service.points
+
+
+async def test_selective_revision_reuses_exact_inputs_and_hides_stale_hits(tmp_path):
+    class CountingModel(Embedder):
+        inputs = None
+
+        def __init__(self):
+            self.inputs = []
+
+        def embed_documents(self, texts):
+            self.inputs.extend(texts)
+            return super().embed_documents(texts)
+
+    model = CountingModel()
+    text = "Authored cobalt.\nQuoted saffron."
+    split = text.index("Quoted")
+    catalog, state, backend, service, key = selective_message(tmp_path, text, embedder=model)
+    set_segments(catalog, key, [(0, split, "authored"), (split, len(text), "unknown")])
+    backend.ensure(key, text)
+    catalog.activate(key, [key])
+    first = state.entry(key)
+    assert model.inputs == [text[:split], text[split:]]
+    set_segments(catalog, key, [(0, split, "authored"), (split, len(text), "quoted")])
+    assert await backend.search("cobalt", 10) == []
+    service.lost = True
+    with pytest.raises(IndexFailure):
+        backend.ensure(key, text)
+    assert not state.ready(key)
+    assert model.inputs == [text[:split], text[split:]]
+    backend.recover(key, text)
+    assert state.ready(key)
+    assert len(service.points) == 1
+    assert state.entry(key)["text_hash"] == first["text_hash"]
+    assert state.entry(key)["embedding_hash"] != first["embedding_hash"]
+    hit = (await backend.search("cobalt", 10))[0]
+    assert hit["metadata"]["source_spans"][0]["source_id"] == key
+    assert hit["metadata"]["source_spans"][0]["start"] == 0
+    assert hit["metadata"]["source_spans"][0]["end"] == split
+    assert hit["text"] == text[:split]
+
+
+def test_selective_provenance_corruption_is_rejected(tmp_path):
+    text = "Authored cobalt."
+    catalog, state, backend, service, key = selective_message(tmp_path, text)
+    backend.ensure(key, text)
+    point = next(iter(service.points.values()))
+    point["payload"]["source_spans"][0]["start"] += 1
+    with pytest.raises(IndexFailure):
+        backend.verify_message(key)
+
+
+def test_selective_changed_input_never_reuses_vector(tmp_path):
+    class CountingModel(Embedder):
+        def __init__(self):
+            self.inputs = []
+
+        def embed_documents(self, texts):
+            self.inputs.extend(texts)
+            return super().embed_documents(texts)
+
+    model = CountingModel()
+    text = "Synthetic cobalt quote."
+    catalog, state, backend, service, key = selective_message(tmp_path, text, embedder=model)
+    backend.ensure(key, text)
+    set_segments(catalog, key, [(0, 10, "quoted"), (10, len(text), "authored")])
+    backend.ensure(key, text)
+    assert model.inputs == [text, text[10:]]
+    assert [p["payload"]["text"] for p in service.points.values()] == [text[10:]]
+
+
+def test_selective_shadow_reuses_only_exact_legacy_chunk_inputs(tmp_path):
+    from proton_rag.search_documents import POLICY_VERSION
+    from proton_rag.extraction_state import migrate
+
+    old_dir, target_dir = tmp_path / "old", tmp_path / "target"
+    old_dir.mkdir()
+    target_dir.mkdir()
+    old_catalog, old_state, old, _ = setup_index(old_dir)
+    key = "proton-mail-" + "a" * 64
+    text = "Synthetic cobalt."
+    old.ensure(key, text)
+
+    class NoEmbedding(Embedder):
+        def embed_documents(self, texts):
+            raise AssertionError("Identical legacy input must reuse its verified vector")
+
+    catalog, state, target, service = setup_index(
+        target_dir, embedder=NoEmbedding(), policy_version=POLICY_VERSION
+    )
+    migrate(catalog)
+    catalog.intent(key, "INBOX", "1", "7", "synthetic-digest", False, {})
+    catalog.store_text(key, text, [], False)
+    target.ensure(key, text, reuse_from=old)
+    assert state.ready(key)
+    assert target.verify_message(key) == 1
+    assert next(iter(service.points.values()))["payload"]["text"] == text
+    assert old_state.binding.get("policy_version") is None
+
+
+def test_selective_pending_replacement_preserves_original_commit_and_backup_proofs(tmp_path):
+    text = "Synthetic cobalt.\nQuoted saffron."
+    split = text.index("Quoted")
+    catalog, state, backend, service, key = selective_message(tmp_path, text)
+    set_segments(catalog, key, [(0, split, "authored"), (split, len(text), "unknown")])
+    backend.ensure(key, text)
+    catalog.activate(key, [key])
+    set_segments(catalog, key, [(0, split, "authored"), (split, len(text), "quoted")])
+
+    def interrupt():
+        raise RuntimeError("Synthetic interruption before source replacement")
+
+    with pytest.raises(RuntimeError):
+        backend.ensure(key, text, before_upload=interrupt)
+    from proton_rag.index_state import committed_clause, read_phases
+
+    assert read_phases(state, [key]) == {key: "ready"}
+    assert state.phases([key]) == {key: "pending"}
+    with catalog.connect() as db:
+        visible = db.execute(
+            f"SELECT key FROM index_messages im WHERE {committed_clause(db)}"
+        ).fetchall()
+    assert [row[0] for row in visible] == [key]
+    assert state.entry(key)["committed"] == 1
+    assert not state.ready(key)
+    assert backend.verify_message(key, allow_partial=True) == 2
+    backend.recover(key, text)
+    assert state.ready(key)
+    assert backend.verify_message(key) == 1
+    assert not state.stale_ids(key)
+    assert not state.stale_points(key)
+
+
+def test_retained_provenance_checks_literal_original_even_without_current_revision(tmp_path):
+    text = "Synthetic cobalt source."
+    catalog, state, backend, service, key = selective_message(tmp_path, text)
+    backend.ensure(key, text)
+    assert backend.verify_message(key, check_source=False) == 1
+    catalog.store_text(key, "Corrupted retained source.", [], False)
+    with pytest.raises(IndexFailure):
+        backend.verify_message(key, check_source=False)

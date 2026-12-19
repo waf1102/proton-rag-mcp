@@ -23,12 +23,14 @@
 > “Find the email with the signed agreement attached.”
 
 - **Search across folders** — index all selectable folders, or choose your own. Folder and label copies share one indexed email.
-- **Find text in attachments** — includes supported PDF and DOCX files.
+- **Find text in attachments** — native PDF/DOCX extraction and opt-in local OCR for PNG, JPEG, TIFF and scanned PDF pages. Selective-index bindings include current page text in semantic search; exact search and grep preserve original evidence.
 - **Keep mail untouched** — no sending, deleting, moving, or marking messages as read.
 - **See where answers came from** — results include subjects, senders, dates, and source citations.
 - **Pick up where you left off** — incremental indexing resumes after interruptions.
 
 For situations described by meaning, use `search_mail` in hybrid mode with `max_bytes=16000`; for identifiers and known phrases, use `grep_mail` with related terms joined by `|`. Include optional `lexical_query` for keyword alternatives in a hybrid call. Check replies and potential confirmations under other subjects with `related_mail(outcome_query=...)` before describing a promise as unresolved. These tools return cited evidence and coverage limits. See [mail retrieval](docs/retrieval.md).
+
+Fresh indexes use source-mapped selective chunks, retaining authored/ambiguous text while omitting confident quotes and signatures from embeddings. Existing indexes require the [verified selective shadow migration](docs/operations-qdrant-migration.md#selective-text-and-ocr-shadow-migration); upgrading code alone never silently rebuilds or changes a bound collection. Quote-only messages remain accessible through exact search, threads and source reads.
 
 ## How it works
 
@@ -59,6 +61,8 @@ Indexing and retrieval run on your machine. Search results are then shared with 
 | **An MCP client** | Claude Code, Cursor, VS Code with Copilot, or another client that can launch a local stdio server. |
 
 **Optional:** an [OpenRouter API key](https://openrouter.ai/settings/keys) with available credits for `answer_mail`. Search works without one. A GPU and a local chat model are not required.
+
+**Optional local OCR:** install Tesseract, its configured language packs and Poppler explicitly. On Debian/Ubuntu: `sudo apt-get install tesseract-ocr tesseract-ocr-eng tesseract-ocr-osd poppler-utils`. Set `RAG_OCR_ENABLED=true` and run the [bounded OCR backfill](docs/operations.md#local-ocr-and-attachment-text). Nothing is downloaded at runtime. OCR is an unverified transcription; page citations resolve through `read_attachment_text`. OCR does not enter the vector index in this release.
 
 ## Get started
 
@@ -270,6 +274,8 @@ For extraction tasks, ask the assistant to search first, then call `read_mail_ba
 For example, ask: “Search in exact mode for `\"American Airlines\"`, then read the matching emails and extract their flight numbers.” Sender, subject, folder, and date filters can narrow the results. Date filters refer to **when the email was sent**; a flight in 2018 may appear in an email sent in 2017. [Search examples and pagination →](docs/retrieval.md)
 
 Citations identify messages in your index; they are not clickable Proton Mail links. PDF and DOCX text extraction is supported; scanned images need OCR before their text can be searched.
+
+Eligible PDF/image source bytes are retained privately for re-extraction, with separate RFC headers and unchanged-text spans. Older catalogs can use the [resumable read-only source backfill](docs/operations.md#retained-sources-and-extraction-backfill) without rebuilding vectors. `index_status.extraction` exposes incomplete source coverage; source retention alone does not add OCR.
 
 ### Optional: enable OpenRouter answers
 
