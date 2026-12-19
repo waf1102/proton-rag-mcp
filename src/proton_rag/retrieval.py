@@ -160,7 +160,7 @@ def compact(hit, query):
 
 
 def coverage_summary(catalog):
-    status = catalog.coverage()
+    status = catalog.coverage(include_extraction=False)
     return {
         key: status[key]
         for key in [

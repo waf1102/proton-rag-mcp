@@ -209,3 +209,77 @@ async def test_semantic_continuation_hides_new_source_revision_and_deleted_paren
     remaining = await call(server, "search_mail", first["next_call"]["arguments"])
     assert remaining["sources"] == []
     assert remaining["has_more"] is False
+
+
+async def test_search_coverage_skips_global_diagnostics_but_status_retains_them(
+    tmp_path, monkeypatch
+):
+    """A normal search must not pay for attachment or full-manifest diagnostics."""
+    catalog = Catalog(tmp_path / "catalog.db")
+    key = seed(catalog, text="Coverage needle")[0]
+    publish_scan(catalog, key, "Coverage scanned receipt")
+    state = bound(catalog, key)
+
+    class Backend:
+        async def search(self, query, limit, **kwargs):
+            return []
+
+    backend = Backend()
+    backend.state = state
+    server = build(catalog, backend)
+    statements = []
+    connect = catalog.connect
+
+    def traced_connect():
+        db = connect()
+        db.set_trace_callback(statements.append)
+        return db
+
+    monkeypatch.setattr(catalog, "connect", traced_connect)
+    for mode, query in [("exact", "needle"), ("exact", "absent"), ("hybrid", "needle")]:
+        result = await call(server, "search_mail", {"query": query, "mode": mode})
+        assert result["coverage"]["unique_messages_indexed"] == 1
+        assert result["coverage"]["ocr_semantic_indexed"] is True
+        assert result["coverage"]["representation_policy"] == "selective-v1"
+    evidence = await call(server, "grep_mail", {"pattern": "needle"})
+    assert evidence["sources"][0]["message_id"] == key
+    related = await call(server, "related_mail", {"message_id": key})
+    assert related["sources"][0]["message_id"] == key
+    # No extraction aggregate (including retained blobs and per-attachment OCR),
+    # and no scan comparing every point manifest just to count zero-vector mail.
+    assert not any("SUM(byte_count)" in sql for sql in statements)
+    assert not any("im.points='[]'" in sql for sql in statements)
+    assert "semantic_zero_vector_messages" not in result["coverage"]
+    assert result["coverage"]["diagnostics_tool"] == "index_status"
+
+    status = await call(server, "index_status", {})
+    assert status["semantic_zero_vector_messages"] == 1
+    assert status["semantic_update_intents"] == 1
+    assert status["extraction"]["ocr"]["processed"] == 1
+    assert status["extraction"]["attachments"]["retained"] == 1
+
+
+async def test_search_mailbox_counts_remain_live_after_retirement(tmp_path):
+    """Removing diagnostic work must not introduce stale cached mailbox totals."""
+    from proton_rag.mailbox import Inventory
+
+    catalog = Catalog(tmp_path / "catalog.db")
+    keys = seed(catalog, 2, text="Coverage needle")
+    catalog.set_scope(["INBOX"])
+    catalog.observe(Inventory("INBOX", "1", ("1", "2")))
+    catalog.folder_finished("INBOX", True)
+    server = build(catalog, object())
+    first = await call(server, "search_mail", {"query": "needle", "mode": "exact"})
+    assert first["coverage"]["coverage_complete"] is True
+    assert first["coverage"]["unique_messages_indexed"] == 2
+    assert first["coverage"]["unique_full_text_available"] == 2
+    assert first["coverage"]["indexed_date_range"] == {
+        "earliest": "2018-08-09",
+        "latest": "2018-08-09",
+    }
+    catalog.retire(keys[0])
+    second = await call(server, "search_mail", {"query": "needle", "mode": "exact"})
+    assert second["coverage"]["coverage_complete"] is False
+    assert second["coverage"]["unique_messages_indexed"] == 1
+    assert second["coverage"]["unique_full_text_available"] == 1
+    assert [hit["message_id"] for hit in second["sources"]] == [keys[1]]

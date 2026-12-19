@@ -213,7 +213,8 @@ class Catalog:
                 (json.dumps(runtime),),
             )
 
-    def coverage(self):
+    def coverage(self, *, include_extraction=True):
+        """Mailbox inventory; opt out of expensive extraction diagnostics for retrieval."""
         with self.connect() as db:
             scope = db.execute("SELECT value FROM catalog_settings WHERE name='folders'").fetchone()
             runtime = db.execute(
@@ -297,7 +298,7 @@ class Catalog:
         known = bool(scope) and all(r["expected"] is not None for r in reports)
         return {
             **index_status,
-            "extraction": self.extraction_coverage(),
+            **({"extraction": self.extraction_coverage()} if include_extraction else {}),
             "runtime": json.loads(runtime[0]) if runtime else {"state": "unknown"},
             "coverage_complete": known and all(r["complete"] for r in reports),
             "folder_entries_expected": sum(r["expected"] for r in reports) if known else None,

@@ -196,10 +196,18 @@ def build(catalog, backend, api_key=None, settings=None):
     evidence = Evidence(catalog, getattr(backend, "state", None), settings=settings)
     related = RelatedMail(catalog, getattr(backend, "state", None))
 
-    def semantic_coverage():
+    def semantic_coverage(*, detailed=False):
         state = getattr(backend, "state", None)
         policy = getattr(state, "policy_version", None)
         result = {"ocr_semantic_indexed": bool(policy)}
+        if policy:
+            result.update(
+                representation_policy=policy,
+                semantic_notice="No-search-text messages retain exact, thread and source access.",
+            )
+        if not detailed:
+            result["diagnostics_tool"] = "index_status"
+            return result
         if policy:
             with catalog.connect() as db:
                 count = db.execute(
@@ -213,10 +221,8 @@ def build(catalog, backend, api_key=None, settings=None):
                     "(SELECT 1 FROM documents d WHERE d.message_key=m.key AND d.active=1)"
                 ).fetchone()[0]
             result.update(
-                representation_policy=policy,
                 semantic_zero_vector_messages=count,
                 semantic_update_intents=pending,
-                semantic_notice="No-search-text messages retain exact, thread and source access.",
             )
         return result
 
@@ -667,7 +673,7 @@ def build(catalog, backend, api_key=None, settings=None):
                 **catalog.coverage(),
                 **lexical.status(catalog),
                 "ocr_processing_enabled": settings.ocr_enabled,
-                **semantic_coverage(),
+                **semantic_coverage(detailed=True),
             }
         )
 
