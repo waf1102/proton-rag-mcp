@@ -1,5 +1,7 @@
-"""Read-only local mail search and optional OpenRouter answers over stdio MCP."""
+"""Read-only local mail search and optional OpenRouter answers over stdio or HTTP MCP."""
 
+import argparse
+import hmac
 import json
 from dataclasses import asdict
 import os
@@ -239,6 +241,8 @@ def build(catalog, backend, api_key=None, settings=None):
     server = MailMCP(
         "proton-mail-rag",
         log_level="CRITICAL",
+        host=settings.mcp_host,
+        port=settings.mcp_port,
         instructions=(
             "For browsing by recency, date, sender, recipient, folder, attachment or conversation "
             "use list_mail (newest first, instant); for counts and top senders use mail_stats; for "
@@ -1213,19 +1217,87 @@ def build(catalog, backend, api_key=None, settings=None):
     return server
 
 
+LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+
+
+def bearer_guard(app, token):
+    """Reject HTTP requests lacking `Authorization: Bearer <token>` before they reach MCP."""
+    expected = f"Bearer {token}".encode()
+
+    async def guarded(scope, receive, send):
+        if scope["type"] == "http":
+            supplied = dict(scope["headers"]).get(b"authorization", b"")
+            if not hmac.compare_digest(supplied, expected):
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 401,
+                        "headers": [
+                            (b"content-type", b"text/plain"),
+                            (b"www-authenticate", b'Bearer realm="proton-rag-mcp"'),
+                        ],
+                    }
+                )
+                await send({"type": "http.response.body", "body": b"Unauthorized"})
+                return
+        await app(scope, receive, send)
+
+    return guarded
+
+
+def http_app(server, settings, env=None):
+    """Build the Streamable HTTP ASGI app, enforcing the bearer-token policy."""
+    env = os.environ if env is None else env
+    token = env.get("RAG_MCP_TOKEN", "")
+    app = server.streamable_http_app()
+    if token:
+        if len(token) < 16:
+            raise ValueError("RAG_MCP_TOKEN must be at least 16 characters")
+        return bearer_guard(app, token)
+    if env.get("RAG_MCP_ALLOW_NO_AUTH") == "1" and settings.mcp_host in LOOPBACK:
+        return app
+    raise ValueError(
+        "HTTP transport requires RAG_MCP_TOKEN; RAG_MCP_ALLOW_NO_AUTH=1 is accepted only "
+        "with a loopback RAG_MCP_HOST"
+    )
+
+
+def serve(server, settings, env=None):
+    if settings.mcp_transport == "stdio":
+        server.run(transport="stdio")
+        return
+    import uvicorn
+
+    uvicorn.run(
+        http_app(server, settings, env),
+        host=settings.mcp_host,
+        port=settings.mcp_port,
+        log_level="warning",
+    )
+
+
 def main():
+    parser = argparse.ArgumentParser(prog="proton-rag-mcp")
+    parser.add_argument("--transport", choices=["stdio", "http"])
+    parser.add_argument("--host")
+    parser.add_argument("--port", type=int)
+    args = parser.parse_args()
+    env = dict(os.environ)
+    for key, value in [
+        ("RAG_MCP_TRANSPORT", args.transport),
+        ("RAG_MCP_HOST", args.host),
+        ("RAG_MCP_PORT", args.port),
+    ]:
+        if value is not None:
+            env[key] = str(value)
     os.umask(0o077)
-    settings = Settings.from_env()
+    settings = Settings.from_env(env)
     settings.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     catalog = Catalog(settings.state_dir / "catalog.db")
     backend = load_index(settings, catalog)
     catalog.bind_workspace(settings.workspace)
-    build(
-        catalog,
-        backend,
-        os.environ.get("OPENROUTER_API_KEY"),
-        settings,
-    ).run(transport="stdio")
+    server = build(catalog, backend, env.get("OPENROUTER_API_KEY"), settings)
+    serve(server, settings, env)
 
 
 if __name__ == "__main__":

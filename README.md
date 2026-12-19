@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/waf1102/proton-rag-mcp/actions/workflows/checks.yml"><img src="https://github.com/waf1102/proton-rag-mcp/actions/workflows/checks.yml/badge.svg" alt="Checks"></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&amp;logoColor=white" alt="Python 3.11 or newer">
-  <img src="https://img.shields.io/badge/MCP-stdio-8B5CF6" alt="MCP over stdio">
+  <img src="https://img.shields.io/badge/MCP-stdio%20%7C%20HTTP-8B5CF6" alt="MCP over stdio or Streamable HTTP">
   <img src="https://img.shields.io/badge/Platform-Linux-3A4856?logo=linux&amp;logoColor=white" alt="Linux">
 </p>
 
@@ -254,6 +254,21 @@ Start the server from the configuration editor, enter your Qdrant key when promp
 </details>
 
 Client configurations only need access to the local index; do not add your Bridge password. Keep API keys in personal configuration, outside Git.
+
+<details>
+<summary><strong>Streamable HTTP (clients that connect by URL)</strong></summary>
+
+Run the server yourself instead of letting the client launch it. HTTP requires a bearer token of at least 16 characters:
+
+```bash
+set -a; source "$HOME/.config/proton-rag/mail.env"; set +a
+export RAG_MCP_TOKEN="$(openssl rand -hex 32)"
+uv run proton-rag-mcp --transport http   # serves http://127.0.0.1:8765/mcp
+```
+
+Point the client at `http://127.0.0.1:8765/mcp` with the header `Authorization: Bearer <token>`. `--host`/`--port` (or `RAG_MCP_HOST`/`RAG_MCP_PORT`) change the bind address. The server has no TLS: for remote clients, keep it on loopback and use an SSH tunnel or a TLS reverse proxy. `RAG_MCP_ALLOW_NO_AUTH=1` disables the token, and is accepted only on a loopback host. The deprecated HTTP+SSE transport is not supported.
+
+</details>
 
 ### Try it
 
