@@ -28,7 +28,7 @@
 - **See where answers came from** — results include subjects, senders, dates, and source citations.
 - **Pick up where you left off** — incremental indexing resumes after interruptions.
 
-For situations described by meaning, use `search_mail` in hybrid mode with `max_bytes=16000`; for identifiers and known phrases, use `grep_mail` with related terms joined by `|`. Include optional `lexical_query` for keyword alternatives in a hybrid call. Check replies and potential confirmations under other subjects with `related_mail(outcome_query=...)` before describing a promise as unresolved. These tools return cited evidence and coverage limits. See [mail retrieval](docs/retrieval.md).
+For quick lookups such as "my last 10 emails", "mail from Alice this week", or "who emails me most", use `list_mail` and `mail_stats`: they read the local catalog directly and answer in milliseconds. For situations described by meaning, use `search_mail` in hybrid mode with `max_bytes=16000`; for identifiers and known phrases, use `grep_mail` with related terms joined by `|`. Include optional `lexical_query` for keyword alternatives in a hybrid call. Check replies and potential confirmations under other subjects with `related_mail(outcome_query=...)` before describing a promise as unresolved. These tools return cited evidence and coverage limits. See [mail retrieval](docs/retrieval.md).
 
 Fresh indexes use source-mapped selective chunks, retaining authored/ambiguous text while omitting confident quotes and signatures from embeddings. Existing indexes require the [verified selective shadow migration](docs/operations-qdrant-migration.md#selective-text-and-ocr-shadow-migration); upgrading code alone never silently rebuilds or changes a bound collection. Quote-only messages remain accessible through exact search, threads and source reads.
 
@@ -263,6 +263,9 @@ Ask your assistant:
 
 | Tool | What it does | Needs OpenRouter? |
 | --- | --- | --- |
+| `list_mail` | Fast, newest-first browsing by date, last N days, sender, recipient, subject, folder, attachments, or conversation. No search query or embeddings. | No |
+| `list_folders` | Lists indexed folders with message counts and newest dates. | No |
+| `mail_stats` | Counts emails by sender, recipient, folder, day, week, month, or year with the same filters. | No |
 | `search_mail` | Finds messages with compact previews, filters, and citations; exact mode can list every matching indexed email. | No |
 | `read_mail` | Opens full extracted message and attachment text by ID; follows pages for long messages. | No |
 | `read_mail_batch` | Reads up to five messages in inline pages, with ready-to-use continuation calls. | No |
