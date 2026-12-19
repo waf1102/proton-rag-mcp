@@ -3,6 +3,7 @@
 import pytest
 
 from proton_rag.catalog import Catalog
+from proton_rag.mailbox import Inventory
 from proton_rag.mcp_server import build
 from test_mail_reading import call
 
@@ -54,6 +55,28 @@ async def test_list_newest_first_pages_by_cursor_without_gaps(tmp_path):
     assert oldest["latest_indexed_date"] == "2018-06-05T12:00:00Z"
 
 
+async def test_undated_mail_pages_after_dated_mail_in_both_orders(tmp_path):
+    catalog, _ = mailbox(tmp_path)
+    for i in (6, 7):
+        key = "proton-mail-" + format(i, "064x")
+        catalog.intent(key, "INBOX", "1", str(i), str(i), False, {"subject": f"Undated {i}"})
+        catalog.activate(key, [])
+    server = build(catalog, object())
+    for order, dated in [
+        ("newest", ["Re: Plans", "Plans", "Plans", "News", "Invoice"]),
+        ("oldest", ["Invoice", "News", "Plans", "Plans", "Re: Plans"]),
+    ]:
+        seen, page = [], await call(server, "list_mail", {"limit": 2, "order": order})
+        while True:
+            seen += [m["subject"] for m in page["messages"]]
+            if not page["has_more"]:
+                break
+            page = await call(server, "list_mail", page["next_call"]["arguments"])
+        assert seen == [*dated, "Undated 6", "Undated 7"]
+    months = await call(server, "mail_stats", {"group_by": "month"})
+    assert [g["group"] for g in months["groups"]] == ["2018-06", "undated"]
+
+
 async def test_list_filters_combine(tmp_path):
     catalog, _ = mailbox(tmp_path)
     server = build(catalog, object())
@@ -67,6 +90,27 @@ async def test_list_filters_combine(tmp_path):
     assert await subjects(folder="Sent") == ["Re: Plans"]
     assert await subjects(sent_after="2018-06-02", sent_before="2018-06-04") == ["Plans", "News"]
     assert await subjects(days=1) == []
+
+
+async def test_unread_filter_uses_synced_flags_and_leaves_unknown_out(tmp_path):
+    catalog, keys = mailbox(tmp_path)
+    server = build(catalog, object())
+    before = await call(server, "list_mail", {"folder": "INBOX"})
+    assert {m["unread"] for m in before["messages"]} == {None}
+    assert (await call(server, "list_mail", {"unread": True}))["messages"] == []
+    inbox = Inventory("INBOX", "1", ("1", "2", "3", "4"), frozenset({"2", "4"}))
+    catalog.record_seen(inbox)
+
+    async def subjects(**args):
+        return [m["subject"] for m in (await call(server, "list_mail", args))["messages"]]
+
+    assert await subjects(unread=True) == ["Plans", "News"]
+    # The Sent copy's flags are unsynced, so it is neither read nor unread.
+    assert await subjects(unread=False) == ["Plans", "Invoice"]
+    counted = await call(server, "mail_stats", {"group_by": "folder", "unread": True})
+    assert [(g["group"], g["count"]) for g in counted["groups"]] == [("INBOX", 2)]
+    folders = {f["folder"]: f["unread"] for f in (await call(server, "list_folders", {}))["folders"]}
+    assert folders == {"INBOX": 2, "Sent": None}
 
 
 async def test_list_cursor_rejects_changed_arguments(tmp_path):

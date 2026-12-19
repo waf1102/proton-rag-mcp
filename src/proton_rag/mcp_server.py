@@ -285,6 +285,7 @@ def build(catalog, backend, api_key=None, settings=None):
         subject: Annotated[str | None, Field(max_length=1000)] = None,
         folder: Annotated[str | None, Field(max_length=2000)] = None,
         has_attachment: bool | None = None,
+        unread: bool | None = None,
         thread_of: Annotated[
             str | None,
             Field(
@@ -299,7 +300,10 @@ def build(catalog, backend, api_key=None, settings=None):
         """List emails by header date, newest first: the fast way to browse mail.
 
         Use for "latest N emails", "mail from last week", "emails from alice", "messages to
-        bob with attachments", "what's in Folders/Work" or a conversation (thread_of). No query,
+        bob with attachments", "unread mail", "what's in Folders/Work" or a conversation
+        (thread_of). unread=true keeps emails unread in any folder; unread=false keeps emails
+        read everywhere. Read status is the indexer's last sync, so it can lag; item unread is
+        null until flags are synced. No query,
         embeddings or ranking: answers come straight from the local catalog in milliseconds.
         days=N keeps the last N days. sent_after (inclusive) / sent_before (exclusive) take ISO
         dates in UTC. sender/recipient/subject are case-insensitive substrings (recipient matches
@@ -326,12 +330,13 @@ def build(catalog, backend, api_key=None, settings=None):
                 subject=subject,
                 folder=folder,
                 has_attachment=has_attachment,
+                unread=unread,
             )
         )
 
     @server.tool(annotations=read)
     async def list_folders() -> CallToolResult:
-        """List indexed folders with unique email counts, observed folder size and newest date.
+        """List indexed folders with unique email, unread and observed folder counts, newest date.
 
         Use folder names from here with list_mail, mail_stats or search_mail folder filters.
         Local catalog only; no mailbox changes.
@@ -350,6 +355,7 @@ def build(catalog, backend, api_key=None, settings=None):
         subject: Annotated[str | None, Field(max_length=1000)] = None,
         folder: Annotated[str | None, Field(max_length=2000)] = None,
         has_attachment: bool | None = None,
+        unread: bool | None = None,
     ) -> CallToolResult:
         """Count indexed emails grouped by sender, recipient, folder, day, week, month or year.
 
@@ -370,6 +376,7 @@ def build(catalog, backend, api_key=None, settings=None):
                 subject=subject,
                 folder=folder,
                 has_attachment=has_attachment,
+                unread=unread,
             )
         )
 

@@ -28,6 +28,14 @@ def iso(timestamp):
     return datetime.fromtimestamp(timestamp, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def read_state(locations):
+    """True if any active copy is unread; None while any copy's flags are unsynced."""
+    seen = [r.get("seen") for r in locations]
+    if 0 in seen:
+        return True
+    return None if None in seen else False
+
+
 def selection(
     *,
     sent_after=None,
@@ -38,6 +46,7 @@ def selection(
     subject=None,
     folder=None,
     has_attachment=None,
+    unread=None,
     clock=time.time,
 ):
     selected = parse_filters(sent_after, sent_before, sender, subject, folder)
@@ -47,6 +56,7 @@ def selection(
         selected["sent_after"] = since if current is None else max(current, since)
     selected["recipient"] = recipient
     selected["has_attachment"] = has_attachment
+    selected["unread"] = unread
     return selected
 
 
@@ -112,22 +122,37 @@ class Browser:
         if order not in ("newest", "oldest"):
             raise ValueError("order must be newest or oldest")
         where, args = predicate(self.catalog, selected)
-        stamp = "ifnull(md.sent_at,0)"
         direction, compare = ("DESC", "<") if order == "newest" else ("ASC", ">")
+        # Walk the sent_at index (CROSS JOIN fixes the join order) so the newest page reads
+        # only a page of rows; undated mail follows in key order.
+        select = (
+            "SELECT m.key,m.metadata,md.sent_at FROM message_dates md "
+            "CROSS JOIN messages m ON m.key=md.key WHERE "
+        )
         with closing(self.catalog.connect()) as db:
             if thread_of is not None:
                 clause, extra = self._thread_clause(db, thread_of)
                 where += clause
                 args = [*args, *extra]
-            if after is not None:
-                where += f" AND ({stamp} {compare} ? OR ({stamp} = ? AND m.key {compare} ?))"
-                args = [*args, after[0], after[0], after[1]]
-            rows = db.execute(
-                f"SELECT m.key,m.metadata,md.sent_at FROM messages m "
-                f"LEFT JOIN message_dates md ON md.key=m.key WHERE {where} "
-                f"ORDER BY {stamp} {direction}, m.key {direction} LIMIT ?",
-                [*args, limit + 1],
-            ).fetchall()
+            rows = []
+            if after is None or after[0] is not None:
+                keyset, keyset_args = "", []
+                if after is not None:
+                    keyset = (
+                        f" AND (md.sent_at {compare} ? OR (md.sent_at = ? AND m.key {compare} ?))"
+                    )
+                    keyset_args = [after[0], after[0], after[1]]
+                rows = db.execute(
+                    select + f"md.sent_at IS NOT NULL{keyset} AND {where} "
+                    f"ORDER BY md.sent_at {direction}, m.key {direction} LIMIT ?",
+                    [*keyset_args, *args, limit + 1],
+                ).fetchall()
+            if len(rows) <= limit:
+                keyset = " AND m.key > ?" if after is not None and after[0] is None else ""
+                rows += db.execute(
+                    select + f"md.sent_at IS NULL{keyset} AND {where} ORDER BY m.key LIMIT ?",
+                    [*([after[1]] if keyset else []), *args, limit + 1 - len(rows)],
+                ).fetchall()
             latest = self._latest(db)
         more = len(rows) > limit
         rows = rows[:limit]
@@ -149,7 +174,7 @@ class Browser:
             raw = json.dumps(
                 {
                     "f": selected, "l": limit, "o": order, "p": preview, "b": max_bytes,
-                    "t": thread_of, "a": [row["sent_at"] or 0, row["key"]],
+                    "t": thread_of, "a": [row["sent_at"], row["key"]],
                 },
                 separators=(",", ":"),
             )
@@ -192,6 +217,7 @@ class Browser:
             "sender": str(meta.get("sender", ""))[:300],
             "recipients": str(meta.get("recipients", ""))[:300],
             "folders": sorted({r["folder"] for r in locations}),
+            "unread": read_state(locations),
         }
         if meta.get("cc"):
             item["cc"] = str(meta["cc"])[:300]
@@ -206,6 +232,8 @@ class Browser:
         with closing(self.catalog.connect()) as db:
             rows = db.execute(
                 "SELECT d.folder,COUNT(DISTINCT d.message_key) AS messages,"
+                "COUNT(DISTINCT CASE WHEN d.seen=0 THEN d.message_key END) AS unread,"
+                "COUNT(d.seen)=COUNT(*) AS flags_known,"
                 "MAX(md.sent_at) AS latest FROM documents d "
                 "JOIN messages m ON m.key=d.message_key AND m.phase='active' "
                 "LEFT JOIN message_dates md ON md.key=d.message_key "
@@ -221,6 +249,7 @@ class Browser:
                 {
                     "folder": r["folder"],
                     "indexed_messages": r["messages"],
+                    "unread": r["unread"] if r["flags_known"] else None,
                     "mailbox_messages": inventory.get(r["folder"]),
                     "latest_date": iso(r["latest"]),
                 }
@@ -229,7 +258,8 @@ class Browser:
             "latest_indexed_date": latest,
             "data_path": "local_only",
             "notice": "indexed_messages counts unique indexed emails per folder; "
-            "mailbox_messages is the last observed folder size (null if unknown).",
+            "mailbox_messages is the last observed folder size (null if unknown). "
+            "unread is null until the indexer has synced that folder's read flags.",
         }
 
     def stats(self, *, group_by, limit=None, **options):
@@ -259,7 +289,9 @@ class Browser:
                     counts[r["label"]] = r["n"]
                     latest_by[r["label"]] = r["latest"]
             else:
-                for r in db.execute("SELECT m.metadata,md.sent_at " + base, args):
+                dated = group_by in ("day", "week", "month", "year")
+                columns = "NULL AS metadata,md.sent_at " if dated else "m.metadata,md.sent_at "
+                for r in db.execute("SELECT " + columns + base, args):
                     for key, label in self._labels(group_by, r):
                         counts[key] += 1
                         labels.setdefault(key, label)
@@ -268,7 +300,10 @@ class Browser:
                         ):
                             latest_by[key] = r["sent_at"]
         if group_by in ("day", "week", "month", "year"):
-            ordered = sorted(counts.items(), key=lambda kv: kv[0], reverse=True)
+            # Newest period first; undated mail last.
+            ordered = sorted(
+                counts.items(), key=lambda kv: (kv[0] != "undated", kv[0]), reverse=True
+            )
         else:
             ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
         groups = [

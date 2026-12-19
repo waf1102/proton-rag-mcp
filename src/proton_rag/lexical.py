@@ -145,6 +145,15 @@ def predicate(catalog, filters):
             "(coalesce(json_array_length(json_extract(m.metadata,'$.attachments')),0)>0)=?"
         )
         args.append(int(filters["has_attachment"]))
+    if filters.get("unread") is not None:
+        # seen is NULL until the folder's next sync reads IMAP flags: neither read nor unread.
+        unread = "EXISTS(SELECT 1 FROM documents d WHERE d.message_key=m.key AND d.active=1 AND d.seen=0)"
+        clauses.append(
+            unread
+            if filters["unread"]
+            else "NOT " + unread + " AND NOT EXISTS(SELECT 1 FROM documents d "
+            "WHERE d.message_key=m.key AND d.active=1 AND d.seen IS NULL)"
+        )
     if filters.get("folder") is not None:
         clauses.append(
             "EXISTS(SELECT 1 FROM documents d WHERE d.message_key=m.key AND d.active=1 AND d.folder=?)"
