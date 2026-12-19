@@ -244,6 +244,8 @@ def synchronize_folder(
         before_batch()
     if not failed:
         _remove(catalog, backend, existing, keep)
+    if inventory.unseen is not None:
+        catalog.record_seen(inventory)
     catalog.folder_finished(folder, successful=not failed)
     return {
         "messages": len(inventory.uids),

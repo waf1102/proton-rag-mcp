@@ -62,6 +62,15 @@ class Catalog:
                                 "Stop the older indexer before migrating this catalog"
                             ) from None
                         self._migrate(db)
+            if "seen" not in {r[1] for r in db.execute("PRAGMA table_info(documents)")}:
+                # NULL until the folder's next sync reads IMAP \Seen flags.
+                db.execute("ALTER TABLE documents ADD COLUMN seen INTEGER")
+            db.execute(
+                "CREATE VIEW IF NOT EXISTS message_read_status AS "
+                "SELECT message_key, MIN(seen) AS seen, "
+                "group_concat(folder, char(10)) AS folders "
+                "FROM documents WHERE active=1 GROUP BY message_key"
+            )
             db.execute(
                 "CREATE INDEX IF NOT EXISTS coverage_locations ON documents(active,folder,validity,message_key)"
             )
@@ -169,6 +178,18 @@ class Catalog:
                     fingerprint,
                     datetime.now(timezone.utc).isoformat(),
                 ),
+            )
+
+    def record_seen(self, inventory):
+        """Store IMAP read status for a folder's current locations."""
+        with self.connect() as db:
+            db.execute(
+                "UPDATE documents SET seen=1 WHERE folder=? AND validity=?",
+                (inventory.folder, inventory.validity),
+            )
+            db.executemany(
+                "UPDATE documents SET seen=0 WHERE folder=? AND validity=? AND uid=?",
+                [(inventory.folder, inventory.validity, uid) for uid in inventory.unseen],
             )
 
     def folder_finished(self, folder, successful):
@@ -418,7 +439,9 @@ class Catalog:
                 (canonical, digest, int(synthetic), json.dumps(metadata)),
             )
             db.execute(
-                "INSERT OR IGNORE INTO documents VALUES (?,?,?,?,?,?,0,?)",
+                "INSERT OR IGNORE INTO documents "
+                "(key,folder,validity,uid,digest,message_key,active,synthetic) "
+                "VALUES (?,?,?,?,?,?,0,?)",
                 (key, folder, validity, uid, digest, canonical, int(synthetic)),
             )
             db.execute("INSERT OR IGNORE INTO message_aliases VALUES (?,?)", (key, canonical))
