@@ -6,7 +6,7 @@ import hashlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from proton_rag.sync import Catalog
-from proton_rag.mcp_server import build
+from proton_rag.mcp_server import build, serve
 from proton_rag.config import Settings
 from proton_rag import mcp_server
 from proton_rag.attachment_text import publish
@@ -106,9 +106,11 @@ with TemporaryDirectory() as state:
     )
     if os.environ.get("FIXTURE_GENERATION"):
         mcp_server.answer = generated_fixture
-    build(
+    settings = Settings.from_env()
+    server = build(
         catalog,
         Backend(),
         api_key="fixture" if os.environ.get("FIXTURE_GENERATION") else None,
-        settings=Settings.from_env(),
-    ).run(transport="stdio")
+        settings=settings,
+    )
+    serve(server, settings)

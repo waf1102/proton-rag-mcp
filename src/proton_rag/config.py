@@ -54,6 +54,9 @@ class Settings:
     search_max: int = 50
     search_ranking: str = "ensemble"
     mcp_result_format: str = "both"
+    mcp_transport: str = "stdio"
+    mcp_host: str = "127.0.0.1"
+    mcp_port: int = 8765
     excerpt_chars: int = 4000
     answer_sources: int = 5
     max_output: int = 1024
@@ -116,6 +119,10 @@ class Settings:
             raise ValueError("RAG_SEARCH_RANKING must be legacy or ensemble")
         if result.mcp_result_format not in {"both", "text"}:
             raise ValueError("RAG_MCP_RESULT_FORMAT must be both or text")
+        if result.mcp_transport not in {"stdio", "http"}:
+            raise ValueError("RAG_MCP_TRANSPORT must be stdio or http")
+        if result.mcp_port > 65535:
+            raise ValueError("Invalid MCP port")
         if result.imap_port > 65535:
             raise ValueError("Invalid IMAP port")
         if result.warn_free_bytes < result.min_free_bytes:

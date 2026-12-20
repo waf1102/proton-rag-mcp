@@ -8,6 +8,93 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 FIXTURE = str(Path(__file__).with_name("fixture_server.py"))
+TOKEN = "fixture-token-0123456789"
+
+
+def free_port():
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+async def start_http(env):
+    port = free_port()
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        FIXTURE,
+        env={**os.environ, "RAG_MCP_TRANSPORT": "http", "RAG_MCP_PORT": str(port), **env},
+        stderr=asyncio.subprocess.PIPE,
+    )
+    import httpx
+
+    for _ in range(100):
+        if proc.returncode is not None:
+            break
+        try:
+            async with httpx.AsyncClient() as http:
+                await http.get(f"http://127.0.0.1:{port}/mcp")
+            return proc, f"http://127.0.0.1:{port}/mcp"
+        except httpx.TransportError:
+            await asyncio.sleep(0.1)
+    return proc, None
+
+
+async def test_http_transport_requires_bearer_token():
+    import httpx
+    from mcp.client.streamable_http import streamable_http_client
+
+    proc, url = await start_http({"RAG_MCP_TOKEN": TOKEN})
+    try:
+        assert url
+        async with httpx.AsyncClient() as http:
+            for headers in [{}, {"Authorization": "Bearer wrong-token-0123456789"}]:
+                response = await http.post(url, json={}, headers=headers)
+                assert response.status_code == 401
+        async with (
+            httpx.AsyncClient(headers={"Authorization": f"Bearer {TOKEN}"}) as http,
+            streamable_http_client(url, http_client=http) as (r, w, _),
+        ):
+            async with ClientSession(r, w) as client:
+                await client.initialize()
+                result = await client.call_tool("grep_mail", {"pattern": "ABC123"})
+                assert not result.isError
+                assert "ABC123" in result.content[0].text
+    finally:
+        proc.terminate()
+        await proc.wait()
+
+
+@pytest.mark.parametrize(
+    "env",
+    [{}, {"RAG_MCP_TOKEN": "short"}, {"RAG_MCP_ALLOW_NO_AUTH": "1", "RAG_MCP_HOST": "0.0.0.0"}],
+)
+async def test_http_transport_refuses_unsafe_configuration(env):
+    proc, url = await start_http({"RAG_MCP_TOKEN": "", **env})
+    try:
+        assert url is None
+        assert await proc.wait() != 0
+        assert b"RAG_MCP_" in await proc.stderr.read()
+    finally:
+        if proc.returncode is None:
+            proc.terminate()
+            await proc.wait()
+
+
+async def test_http_transport_allows_explicit_loopback_without_auth():
+    from mcp.client.streamable_http import streamable_http_client
+
+    proc, url = await start_http({"RAG_MCP_TOKEN": "", "RAG_MCP_ALLOW_NO_AUTH": "1"})
+    try:
+        assert url
+        async with streamable_http_client(url) as (r, w, _):
+            async with ClientSession(r, w) as client:
+                await client.initialize()
+                assert (await client.list_tools()).tools
+    finally:
+        proc.terminate()
+        await proc.wait()
 
 
 async def test_sdk_rejects_unknown_arguments_and_nested_read_options():
