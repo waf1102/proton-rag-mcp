@@ -52,9 +52,10 @@ async def test_http_transport_requires_bearer_token():
             for headers in [{}, {"Authorization": "Bearer wrong-token-0123456789"}]:
                 response = await http.post(url, json={}, headers=headers)
                 assert response.status_code == 401
-        async with httpx.AsyncClient(
-            headers={"Authorization": f"Bearer {TOKEN}"}
-        ) as http, streamable_http_client(url, http_client=http) as (r, w, _):
+        async with (
+            httpx.AsyncClient(headers={"Authorization": f"Bearer {TOKEN}"}) as http,
+            streamable_http_client(url, http_client=http) as (r, w, _),
+        ):
             async with ClientSession(r, w) as client:
                 await client.initialize()
                 result = await client.call_tool("grep_mail", {"pattern": "ABC123"})
